@@ -167,7 +167,7 @@ def test_swjr_live_http_html_js_and_sourcemap_virtual_ide(tmp_path: Path) -> Non
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
     try:
-        eng = SWJREngine(db_path=tmp_path / "live.db")
+        eng = SWJREngine(db_path=tmp_path / "live.db", url_validator=lambda _u: None)
         base = f"http://127.0.0.1:{port}"
 
         page = asyncio.run(eng.load(base + "/"))
@@ -208,14 +208,17 @@ def test_swjr_inline_base64_sourcemap_and_mcp_server_registration(tmp_path: Path
     tools = set(mcp._tool_manager._tools.keys())
     expected = {
         "swjr_load",
+        "swjr_load_many",
         "swjr_outline",
         "swjr_search",
         "swjr_search_all",
         "swjr_read",
         "swjr_extract",
+        "swjr_modules",
         "swjr_module",
         "swjr_references",
         "swjr_chunks",
+        "swjr_diff",
         "swjr_sourcemap_tree",
         "swjr_sourcemap_read",
         "swjr_cache",
@@ -263,3 +266,180 @@ def test_real_world_regex_quotes_windowing_enclosing_extract_and_first_party_scr
     assert scripts["first_party"] == ["https://app.example.com/_next/static/chunks/main.js"]
     assert scripts["third_party"] == ["https://www.googletagmanager.com/gtag/js?id=G-123"]
     assert scripts["all"][0] == scripts["first_party"][0]
+
+
+def test_v2_temu_audit_p0_regressions(tmp_path: Path) -> None:
+    """Comprehensive regression suite covering every P0 & P1 bug found in the live Temu audit."""
+    eng = SWJREngine(db_path=tmp_path / "v2.db")
+
+    # P0-6: Lexer-based extract on `}),x(this,"sendEmailCode",function() { ... }` + braces in strings/regexes
+    temu_shape = (
+        'function outer() {\n'
+        '  var a = 1;\n'
+        '}),x(this,"sendEmailCode",function() {\n'
+        '  const fakeBrace = "} not a close brace {";\n'
+        '  const re = /\\}/;\n'
+        '  return fetch("/api/bg/sigerus/auth/send_email_code", { method: "POST" });\n'
+        '})\n'
+        'function after() { return 2; }\n'
+    )
+    loaded = asyncio.run(eng.load("inline://temu_shape.js", inline_code=temu_shape))
+    bid = loaded["bundle_id"]
+
+    by_line = eng.extract(bid, line=3)
+    assert by_line["start_line"] == 3
+    assert by_line["end_line"] == 7
+    assert "/api/bg/sigerus/auth/send_email_code" in by_line["code"]
+
+    by_inner_line = eng.extract(bid, line=6)
+    assert by_inner_line["start_line"] == 3
+    assert by_inner_line["end_line"] == 7
+
+    by_sym = eng.extract(bid, symbol="sendEmailCode")
+    assert by_sym["start_line"] == 3
+    assert by_sym["end_line"] == 7
+
+    # P0-4 & P0-5: Modern.js __LOADABLE_LOADED_CHUNKS__, n.e(5283), real 3rd-param imports, no Array(576) or fid: fake modules, n.d exports
+    modernjs_code = (
+        '(self.__LOADABLE_LOADED_CHUNKS__=self.__LOADABLE_LOADED_CHUNKS__||[]).push([[6259],{\n'
+        '  23665: function(e, t, n) {\n'
+        '    n.d(t, { sendEmailCode: function() { return fn; }, verifyOtp: () => v });\n'
+        '    var buf = Array(576);\n'
+        '    var dep = n(72505);\n'
+        '    var lazy = n.e(5283);\n'
+        '    var obj = { fid: function(x) { return x; } };\n'
+        '    return [buf, dep, lazy, obj];\n'
+        '  },\n'
+        '  72505: function(e, t, r) {\n'
+        '    return fetch("/api/bg/sigerus/auth/login");\n'
+        '  }\n'
+        '}]);\n'
+    )
+    mj = asyncio.run(eng.load("inline://modernjs_index.js", inline_code=modernjs_code))
+    mj_id = mj["bundle_id"]
+    assert mj["bundler"] == "modernjs_webpack"
+    assert mj["modules_total"] == 2
+    assert mj["modules_truncated"] is False
+    assert mj["lazy_chunks_found"] >= 1
+
+    ch = eng.chunks(mj_id)
+    assert any(c.get("chunk_id") == "5283" for c in ch["chunks"])
+
+    mods_list = eng.modules(mj_id)
+    assert mods_list["modules_total"] == 2
+    mod_ids = {m["module_id"] for m in mods_list["modules"]}
+    assert mod_ids == {"23665", "72505"}  # "fid" must NOT be indexed as a module!
+
+    m23665 = eng.module(mj_id, "23665")
+    assert m23665["imports"] == ["72505"]  # Array(576) must NOT be in imports!
+    assert "sendEmailCode" in m23665["exports"]
+    assert "verifyOtp" in m23665["exports"]
+
+    # P0-2 & P0-3: Local HTML detection + CDN assets grouped under page_assets_by_host (not third-party analytics!)
+    local_html = tmp_path / "temu_saved.html"
+    local_html.write_text(
+        '<!doctype html><html><head>'
+        '<script src="https://static.kwcdn.com/m-assets/assets/modernjs/runtime.js"></script>'
+        '<script src="https://static.kwcdn.com/m-assets/assets/modernjs/index.js"></script>'
+        '<link rel="modulepreload" href="https://static.kwcdn.com/m-assets/assets/modernjs/5283.js">'
+        '<script src="https://www.googletagmanager.com/gtag/js?id=G-1"></script>'
+        '</head><body><script>window.__INIT__=1;</script></body></html>',
+        encoding="utf-8",
+    )
+    html_res = asyncio.run(eng.load(str(local_html)))
+    assert html_res["ok"] is True
+    assert html_res["kind"] == "html_page"
+    assert html_res["page_assets_count"] == 3
+    assert "static.kwcdn.com" in html_res["page_assets_by_host"]
+    assert html_res["analytics_count"] == 1
+    assert html_res["inline_scripts_count"] == 1
+
+    # P0-7: Honest search stats (multiple occurrences per line + adjacent lines NOT dropped) + outline pagination
+    dense_routes = "\n".join(f'const r{i} = "/api/v1/item_{i}"; // password_reset password_reset' for i in range(40))
+    dense_routes += '\nconst img = "/upload_aimg/banner.png.slim.png";\n'
+    dl = asyncio.run(eng.load("inline://dense.js", inline_code=dense_routes))
+    dl_id = dl["bundle_id"]
+
+    srch = eng.search(dl_id, "password_reset", context_lines=4, limit=10)
+    assert srch["occurrences_total"] == 80  # 40 lines x 2 per line
+    assert srch["matched_lines_total"] == 40
+    assert srch["match_count"] == 10
+    assert srch["truncated"] is True
+    assert srch["next_offset"] == 10
+
+    out_min = eng.outline(dl_id, detail="minimal")
+    assert out_min["api_routes_total"] == 40  # .png.slim.png filtered out!
+    assert out_min["api_routes_truncated"] is True
+    out_page2 = eng.outline(dl_id, section="routes", offset=20, limit=25)
+    assert out_page2["total"] == 40
+    assert out_page2["returned"] == 20
+    assert out_page2["truncated"] is False
+
+    # P0-8: Exact post-filtered search_all (0 false positives on "/api/bg")
+    noise_code = 'const a = "api";\nconst b = "bg";\nconst real = "/api/bg/sigerus/auth/login";\n'
+    nl = asyncio.run(eng.load("inline://noise.js", inline_code=noise_code))
+    sa = eng.search_all("/api/bg", bundle_id=nl["bundle_id"])
+    assert sa["hit_count"] == 1
+    assert "/api/bg/sigerus/auth/login" in sa["hits"][0]["snippet"]
+
+    # P1-10: Static obfuscation detection
+    obf_code = "var _0x1a2b=['cookie'];" + ";".join(f"var _0x{1000+i:x}=_0x1a2b[0]" for i in range(25))
+    obf_res = asyncio.run(eng.load("inline://challenge.js", inline_code=obf_code))
+    assert obf_res["obfuscated"] is True
+    assert "obfuscation_warning" in obf_res
+
+    # P1-13: swjr_diff + swjr_load_many
+    v1 = asyncio.run(eng.load("inline://v1.js", inline_code='function fetchOld(){return fetch("/api/v1/old");}\n'))
+    v2 = asyncio.run(eng.load("inline://v2.js", inline_code='function fetchOld(){return fetch("/api/v1/old");}\nfunction createOrder(){return fetch("/api/v2/new");}\n'))
+    diff = eng.diff(v1["bundle_id"], v2["bundle_id"])
+    assert "/api/v2/new" in diff["routes_added"]
+    assert "createOrder" in diff["symbols_added"]
+
+    f_a = tmp_path / "a.js"
+    f_b = tmp_path / "b.js"
+    f_a.write_text("function a(){return 1;}", encoding="utf-8")
+    f_b.write_text("function b(){return 2;}", encoding="utf-8")
+    batch = asyncio.run(eng.load_many([str(f_a), str(f_b), str(tmp_path / "missing.js")]))
+    assert batch["succeeded_count"] == 2
+    assert batch["failed_count"] == 1
+
+    # P0-9 & P1-14: Structured MCP errors + default SSRF guard
+    mcp = build_swjr_mcp(db_path=tmp_path / "mcp_err.db")
+    tools = mcp._tool_manager._tools
+
+    bad_bid = asyncio.run(tools["swjr_outline"].fn(bundle_id="js_doesnotexist"))
+    assert bad_bid["ok"] is False
+    assert bad_bid["error_code"] == "BUNDLE_NOT_FOUND"
+    assert bad_bid["hint"]
+
+    ssrf_err = asyncio.run(tools["swjr_load"].fn(source="http://169.254.169.254/latest/meta-data/"))
+    assert ssrf_err["ok"] is False
+    assert ssrf_err["error_code"] == "SSRF_BLOCKED"
+
+    # P0-1: Bot-wall challenge detection on HTTP 200/403 interstitial
+    port = _free_port()
+
+    class _BotHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            body = b"<!doctype html><html><head><title>Just a moment...</title></head><body><script>var _0x1a2b=1,_0x2b3c=2,_0x3c4d=3,_0x4d5e=4,_0x5e6f=5,_0x6f70=6;window.cf_chl_opt={};</script></body></html>"
+            self.send_response(403)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", port), _BotHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        bot_eng = SWJREngine(db_path=tmp_path / "bot.db", url_validator=lambda _u: None)
+        bot_res = asyncio.run(bot_eng.load(f"http://127.0.0.1:{port}/"))
+        assert bot_res["ok"] is False
+        assert bot_res["kind"] == "bot_challenge"
+        assert bot_res["provider"] == "cloudflare"
+    finally:
+        srv.shutdown()
+        srv.server_close()

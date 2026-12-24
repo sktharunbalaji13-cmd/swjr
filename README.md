@@ -41,22 +41,34 @@ pip install -e .
 }
 ```
 
-## Available MCP Tools (12)
+## Available MCP Tools (15)
 
 | Tool | Purpose |
 |---|---|
-| `swjr_load` | Fetch/load JS URL, HTML page URL (discovers `<script>` tags), or local `.js` file; returns compact `bundle_id` + stats |
-| `swjr_outline` | Compact semantic Table of Contents: symbols, API/fetch routes, GraphQL ops, role/feature flags, DOM handlers with line numbers |
-| `swjr_search` | Keyword or regex search across a beautified bundle with `±N` context lines |
-| `swjr_search_all` | Instant SQLite FTS5 search across every cached bundle and unpacked source-map file |
-| `swjr_read` | Paginated beautified line reader (`start_line`, `max_lines`, `next_start_line`) |
-| `swjr_extract` | Balanced `{ ... }` function, class, or block extractor by symbol name or line number |
-| `swjr_module` | Jump directly to an indexed Webpack module by ID (e.g. `4821`) with its imported module IDs |
+| `swjr_load` | Fetch/load JS URL, remote/local HTML page (discovers CDN & app `<script>` / `modulepreload` assets), local `.js` file, or `inline_code`; detects anti-bot challenges (`kind="bot_challenge"`); returns compact `bundle_id` + stats |
+| `swjr_load_many` | Batch-load up to 25 JS/HTML URLs or local files in parallel with bounded concurrency |
+| `swjr_outline` | Token-budgeted (<1K tokens in `minimal` mode) semantic Table of Contents with truthful `*_total` / `*_truncated` flags, plus section pagination (`routes`, `symbols`, `exports`, `graphql`, `flags`, `dom`) |
+| `swjr_search` | Literal or regex search across a beautified bundle with exact `occurrences_total`, `matched_lines_total`, `truncated`, `next_offset`, and zero silent overlap suppression |
+| `swjr_search_all` | Cross-bundle search using SQLite FTS5 recall + strict exact/regex line post-filtering (zero false positives) with `bundle_id` scoping |
+| `swjr_read` | Paginated beautified line reader (`start_line`, `max_lines`, `max_line_chars`, `next_start_line`) |
+| `swjr_extract` | String/regex/template-aware lexer `{ ... }` function, class, or block extractor by symbol name or line number |
+| `swjr_modules` | List indexed Webpack/Modern.js/Rspack modules (`module_id`, line span, real `n.d()` exports, real 3rd-param imports) with query filter and pagination |
+| `swjr_module` | Jump directly to an indexed bundler module by ID (e.g. `72505`) with its code, real exports, and imported module IDs |
 | `swjr_references` | Find all call sites and references to a symbol with surrounding context |
-| `swjr_chunks` | List all lazy-loaded Webpack/Vite/Next.js chunks discovered in a bundle |
+| `swjr_chunks` | List all lazy-loaded Webpack, Modern.js/Loadable (`n.e(...)`), Vite, Next.js, Turbopack, Rspack, and `import()` chunks |
+| `swjr_diff` | Diff two loaded bundles (e.g. old vs new deploy) across added/removed routes, module exports, symbols, and lazy chunks |
 | `swjr_sourcemap_tree` | Browse the unpacked original TypeScript/JSX file tree from a `.js.map` |
 | `swjr_sourcemap_read` | Read paginated lines from an unpacked original source-map file |
 | `swjr_cache` | Inspect disk cache stats (`status`) or clear one/all bundles (`clear`) |
+
+## What's New in v2.0.0
+
+- **Anti-Bot Challenge Detection & Browser Headers:** Detects Cloudflare, Akamai, DataDome, PerimeterX, AWS WAF, and obfuscated JS interstitials (`ok: False, kind: "bot_challenge"`) instead of silently indexing challenge scripts; exposes `headers` and `inline_code` on `swjr_load`.
+- **CDN-Aware HTML & Local `.html` Ingestion:** Groups non-analytics CDN app bundles under `page_assets_by_host` (separating analytics trackers) and sniffs HTML on both remote URLs and local `.html` files.
+- **Modern.js / Loadable / Turbopack / Rspack Support:** Recognizes `__LOADABLE_LOADED_CHUNKS__`, `n.e(...)` chunk refs, Turbopack, and Rspack; extracts real `n.d(t, {...})` module exports and real 3rd-param `require()` imports (eliminating `Array(576)` / `fid:` false positives).
+- **Lexer-Based `swjr_extract`:** Ignores `{}` inside strings, regexes, template literals, and comments; handles minified shapes like `}),x(this,"sendEmailCode",function() {`.
+- **Truthful Stats & Pagination:** `swjr_search` reports exact `occurrences_total` and never silently drops adjacent matches; `swjr_outline` paginates every section with truthful `*_total` and `*_truncated` flags; `swjr_search_all` post-filters FTS5 candidates for zero false positives.
+- **Structured Errors & Default SSRF Guard:** Every MCP tool returns `{ok: False, error_code, message, hint}` on error, and blocks cloud metadata / private IPs by default (`SWJR_ALLOW_PRIVATE_URLS=1` to opt in).
 
 ## License
 

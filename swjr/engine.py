@@ -1,22 +1,28 @@
-"""High-level Smart Web JavaScript Reader (SWJR) Engine.
+"""High-level Smart Web JavaScript Reader (SWJR) Engine (v2.0.0).
 
 Provides progressive-disclosure, token-bounded navigation over multi-megabyte
 minified web JavaScript bundles, lazy code-split chunks, and unpacked ``.js.map``
-source trees with zero RAM blowup.
+source trees with zero RAM blowup, truthful stats, bot-wall detection,
+SSRF guardrails, and structured errors.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import ipaddress
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 import httpx
 
 from .analyzer import (
     build_semantic_outline,
+    detect_obfuscation,
     extract_balanced_block,
     find_symbol_definition_line,
     find_symbol_references,
@@ -32,6 +38,159 @@ from .sourcemap import (
 from .store import SWJRStore
 
 MAX_BUNDLE_BYTES = 20 * 1024 * 1024  # 20 MB safe cap
+
+_DEFAULT_BROWSER_HEADERS: dict[str, str] = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/132.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "169.254.169.254",
+        "169.254.170.2",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "fd00:ec2::254",
+    }
+)
+
+_BOT_PROVIDER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("cloudflare", re.compile(r"cf-browser-verification|cf_chl_opt|challenges\.cloudflare\.com|Just a moment\.\.\.|Attention Required!\s*\|\s*Cloudflare", re.IGNORECASE)),
+    ("akamai", re.compile(r"_abck|bm_sz|ak_bmsc|/akam/\d+/|sec-if-cpt-container|akam-sw\.js", re.IGNORECASE)),
+    ("datadome", re.compile(r"geo\.captcha-delivery\.com|datadome|dd\.js", re.IGNORECASE)),
+    ("perimeterx", re.compile(r"px-captcha|_pxhd|perimeterx|human-challenge", re.IGNORECASE)),
+    ("aws_waf", re.compile(r"awswaf|aws-waf-captcha|challenge\.js\?.*aws", re.IGNORECASE)),
+)
+_OBF_CHALLENGE_RE = re.compile(r"_0x[0-9a-f]{3,10}\b")
+
+
+class SWJRError(ValueError):
+    """Structured error carrying error_code, human message, and actionable hint."""
+
+    def __init__(self, error_code: str, message: str, *, hint: str = "") -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.message = message
+        self.hint = hint
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "error_code": self.error_code,
+            "message": self.message,
+            "hint": self.hint or None,
+        }
+
+
+def default_url_guard(url: str) -> None:
+    """Block SSRF targets (cloud metadata, link-local, loopback/private IPs) by default.
+
+    Set ``SWJR_ALLOW_PRIVATE_URLS=1`` or pass a custom ``url_validator`` to permit
+    local/private targets (e.g. localhost dev servers or authorized internal ranges).
+    """
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise SWJRError(
+            "UNSUPPORTED_SCHEME",
+            f"Unsupported URL scheme '{parsed.scheme or 'none'}'. Only http:// and https:// are allowed.",
+            hint="Pass an http(s):// URL or a local .js/.html file path.",
+        )
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise SWJRError("INVALID_URL", f"URL '{url}' is missing a hostname.")
+
+    if host in _BLOCKED_METADATA_HOSTS:
+        raise SWJRError(
+            "SSRF_BLOCKED",
+            f"Blocked request to cloud metadata host '{host}'.",
+            hint="SWJR blocks cloud metadata endpoints to prevent SSRF.",
+        )
+
+    allow_private = os.environ.get("SWJR_ALLOW_PRIVATE_URLS", "").strip().lower() in ("1", "true", "yes")
+    if not allow_private:
+        if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+            raise SWJRError(
+                "SSRF_BLOCKED",
+                f"Blocked request to local host '{host}'.",
+                hint="Set SWJR_ALLOW_PRIVATE_URLS=1 or pass a custom url_validator to allow local/private targets.",
+            )
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+                raise SWJRError(
+                    "SSRF_BLOCKED",
+                    f"Blocked request to non-public IP '{host}'.",
+                    hint="Set SWJR_ALLOW_PRIVATE_URLS=1 or pass a custom url_validator to allow private IPs.",
+                )
+        except ValueError:
+            pass  # Regular public hostname
+
+
+def _is_html_document(raw_text: str, ctype: str, source: str) -> bool:
+    ct = (ctype or "").lower()
+    if "text/html" in ct or "application/xhtml" in ct:
+        return True
+    src_l = (source or "").lower().split("?", 1)[0]
+    if src_l.endswith((".html", ".htm")):
+        return True
+    head = raw_text[:1024].lstrip().lower()
+    return head.startswith(("<!doctype html", "<html", "<head", "<body"))
+
+
+def _detect_bot_challenge(
+    html_text: str,
+    *,
+    status_code: int,
+    scripts_found: int,
+    source: str,
+) -> dict[str, Any] | None:
+    """Detect anti-bot interstitial pages (Akamai, Cloudflare, DataDome, PX, obfuscated JS wall)."""
+    provider = ""
+    for name, pat in _BOT_PROVIDER_PATTERNS:
+        if pat.search(html_text):
+            provider = name
+            break
+
+    # Interstitial with 0 real scripts + heavy obfuscated inline challenge or bot-wall status
+    if not provider and scripts_found == 0:
+        if status_code in (403, 429, 503):
+            provider = "waf_or_bot_wall"
+        elif len(html_text) < 30_000 and (
+            len(_OBF_CHALLENGE_RE.findall(html_text)) >= 6
+            or (
+                re.search(r"document\.cookie", html_text, re.IGNORECASE)
+                and re.search(r"location\.reload|window\.location", html_text, re.IGNORECASE)
+            )
+            or re.search(r"verify you are human|enable javascript and cookies|access denied", html_text, re.IGNORECASE)
+        ):
+            provider = "js_challenge_interstitial"
+
+    if not provider:
+        return None
+
+    return {
+        "ok": False,
+        "kind": "bot_challenge",
+        "error_code": "BOT_CHALLENGE",
+        "provider": provider,
+        "status_code": status_code,
+        "source": source,
+        "scripts_found": scripts_found,
+        "message": (
+            f"Target returned an anti-bot challenge ({provider}, HTTP {status_code}) "
+            "instead of the real application HTML/JS."
+        ),
+        "hint": (
+            "Do not treat this challenge page as app JS. Harvest the real script URLs or saved HTML "
+            "from an authenticated browser session, or pass valid session headers/cookies to swjr_load."
+        ),
+    }
 
 
 class SWJREngine:
@@ -51,17 +210,101 @@ class SWJREngine:
     def _validate_url(self, url: str) -> None:
         if self.url_validator is not None:
             self.url_validator(url)
+        else:
+            default_url_guard(url)
 
-    async def _fetch_text(self, url: str, *, headers: dict[str, str] | None = None) -> tuple[str, str]:
+    async def _fetch_text(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[str, str, int, str]:
         self._validate_url(url)
+        merged_headers = dict(_DEFAULT_BROWSER_HEADERS)
+        if headers:
+            lower_map = {k.lower(): k for k in merged_headers}
+            for k, v in headers.items():
+                existing = lower_map.get(k.lower())
+                if existing and existing != k:
+                    merged_headers.pop(existing, None)
+                merged_headers[k] = str(v)
+
         async with httpx.AsyncClient(timeout=self.timeout_seconds, follow_redirects=True) as client:
-            resp = await client.get(url, headers=headers or {"User-Agent": "swjr/1.0"})
-            resp.raise_for_status()
+            resp = await client.get(url, headers=merged_headers)
+            final_url = str(resp.url)
+            if final_url != url:
+                self._validate_url(final_url)
+
             raw = resp.content
             if len(raw) > MAX_BUNDLE_BYTES:
-                raise ValueError(f"Resource exceeds {MAX_BUNDLE_BYTES // (1024 * 1024)} MB safety cap")
+                raise SWJRError(
+                    "RESOURCE_TOO_LARGE",
+                    f"Resource exceeds {MAX_BUNDLE_BYTES // (1024 * 1024)} MB safety cap.",
+                )
             ctype = str(resp.headers.get("content-type") or "").lower()
-            return raw.decode("utf-8", errors="replace"), ctype
+            text = raw.decode("utf-8", errors="replace")
+
+            if resp.status_code >= 400:
+                if resp.status_code in (403, 429, 503) and _is_html_document(text, ctype, final_url):
+                    return text, ctype, resp.status_code, final_url
+                raise SWJRError(
+                    "HTTP_ERROR",
+                    f"HTTP {resp.status_code} fetching '{url}'.",
+                    hint="Verify the URL is reachable or pass required Cookie/Authorization headers.",
+                )
+            return text, ctype, resp.status_code, final_url
+
+    def _handle_html_document(
+        self,
+        raw_text: str,
+        *,
+        source: str,
+        status_code: int = 200,
+        is_remote: bool = True,
+    ) -> dict[str, Any]:
+        scripts_info = discover_html_scripts(raw_text, source if is_remote else "")
+        all_scripts = scripts_info["all"]
+        if is_remote:
+            challenge = _detect_bot_challenge(
+                raw_text,
+                status_code=status_code,
+                scripts_found=len(all_scripts),
+                source=source,
+            )
+            if challenge is not None:
+                return challenge
+
+        page_assets = scripts_info["page_assets"]
+        page_assets_by_host = scripts_info["page_assets_by_host"]
+        analytics = scripts_info["analytics_scripts"]
+        first_party = scripts_info["first_party"]
+        third_party = scripts_info["third_party"]
+        primary = page_assets[0] if page_assets else (all_scripts[0] if all_scripts else "")
+
+        return {
+            "ok": True,
+            "kind": "html_page",
+            "source": source,
+            "scripts_found": len(all_scripts),
+            "page_assets_count": len(page_assets),
+            "page_assets_by_host": {h: urls[:60] for h, urls in page_assets_by_host.items()},
+            "page_assets": page_assets[:100],
+            "page_assets_truncated": len(page_assets) > 100,
+            "analytics_count": len(analytics),
+            "analytics_scripts": analytics[:30],
+            "inline_scripts_count": scripts_info["inline_scripts_count"],
+            # Backwards-compatible aliases
+            "first_party_count": len(first_party),
+            "third_party_count": len(third_party),
+            "first_party_scripts": first_party[:100],
+            "third_party_scripts": third_party[:30],
+            "scripts": all_scripts[:100],
+            "next_hint": (
+                f"Call swjr_load(source='{primary}') or swjr_load_many(sources=[...]) to index the application bundles."
+                if primary
+                else "No external <script src> or modulepreload tags found in this HTML document."
+            ),
+        }
 
     async def load(
         self,
@@ -72,48 +315,43 @@ class SWJREngine:
         force: bool = False,
         inline_code: str | None = None,
     ) -> dict[str, Any]:
-        """Load a remote JS URL, an HTML page URL (listing its script bundles), a local .js file, or inline code.
+        """Load a remote JS URL, remote/local HTML page, local .js file, or inline code.
 
         Returns a tiny (~120-token) metadata summary + ``bundle_id`` + ``next_hint`` so the LLM
         never dumps a multi-megabyte bundle directly into context.
         """
         src = (source or "").strip()
+        is_remote = False
+        status_code = 200
         if inline_code is not None:
             raw_text = inline_code
             ctype = "application/javascript"
             src = src or "inline://bundle.js"
         elif src.startswith(("http://", "https://")):
-            raw_text, ctype = await self._fetch_text(src, headers=headers)
-            if "text/html" in ctype or raw_text[:512].lstrip().lower().startswith(("<!doctype html", "<html")):
-                scripts_info = discover_html_scripts(raw_text, src)
-                first_party = scripts_info["first_party"]
-                third_party = scripts_info["third_party"]
-                all_scripts = scripts_info["all"]
-                primary = first_party[0] if first_party else (all_scripts[0] if all_scripts else "")
-                return {
-                    "ok": True,
-                    "kind": "html_page",
-                    "source": src,
-                    "scripts_found": len(all_scripts),
-                    "first_party_count": len(first_party),
-                    "third_party_count": len(third_party),
-                    "first_party_scripts": first_party[:50],
-                    "third_party_scripts": third_party[:20],
-                    "scripts": all_scripts[:60],
-                    "next_hint": (
-                        f"Call swjr_load(source='{primary}') to load and index the primary first-party JS bundle."
-                        if primary
-                        else "No external <script src> tags found on this HTML page."
-                    ),
-                }
+            is_remote = True
+            raw_text, ctype, status_code, final_url = await self._fetch_text(src, headers=headers)
+            src = final_url
         else:
+            if not src:
+                raise SWJRError("INVALID_ARGUMENT", "source (or inline_code) is required.")
             p = Path(src)
             if not p.is_file():
-                raise FileNotFoundError(f"JS file not found: {src}")
+                raise SWJRError(
+                    "FILE_NOT_FOUND",
+                    f"File not found: '{src}'.",
+                    hint="Provide a valid http(s):// URL, an existing local .js/.html path, or inline_code.",
+                )
             if p.stat().st_size > MAX_BUNDLE_BYTES:
-                raise ValueError(f"File exceeds {MAX_BUNDLE_BYTES // (1024 * 1024)} MB safety cap")
+                raise SWJRError(
+                    "RESOURCE_TOO_LARGE",
+                    f"File exceeds {MAX_BUNDLE_BYTES // (1024 * 1024)} MB safety cap.",
+                )
             raw_text = p.read_text(encoding="utf-8", errors="replace")
+            ctype = "text/html" if p.suffix.lower() in (".html", ".htm") else "application/javascript"
             src = str(p.resolve())
+
+        if inline_code is None and _is_html_document(raw_text, ctype, src):
+            return self._handle_html_document(raw_text, source=src, status_code=status_code, is_remote=is_remote)
 
         raw_bytes = len(raw_text.encode("utf-8", errors="replace"))
         sha = hashlib.sha256(raw_text.encode("utf-8", errors="replace")).hexdigest()
@@ -125,7 +363,9 @@ class SWJREngine:
                 sm_paths = self.store.list_sourcemap_paths(str(cached["bundle_id"]))
                 chunks = json.loads(cached["chunks_json"] or "[]")
                 modules = json.loads(cached["modules_json"] or "[]")
-                return {
+                out = json.loads(cached["outline_json"] or "{}")
+                obf = out.get("obfuscation") or {}
+                res: dict[str, Any] = {
                     "ok": True,
                     "cached": True,
                     "bundle_id": cached["bundle_id"],
@@ -136,15 +376,23 @@ class SWJREngine:
                     "beautified_lines": cached["beautified_lines"],
                     "was_minified": bool(cached["was_minified"]),
                     "modules_indexed": len(modules),
+                    "modules_total": int(out.get("modules_total") or len(modules)),
+                    "modules_truncated": bool(out.get("modules_truncated", False)),
                     "lazy_chunks_found": len(chunks),
                     "sourcemap_files": len(sm_paths),
-                    "next_hint": self._build_next_hint(str(cached["bundle_id"]), len(sm_paths), len(chunks)),
+                    "obfuscated": bool(obf.get("obfuscated", False)),
+                    "next_hint": self._build_next_hint(str(cached["bundle_id"]), len(sm_paths), len(chunks), len(modules)),
                 }
+                if obf.get("obfuscated"):
+                    res["obfuscation_warning"] = obf.get("reason")
+                return res
 
         beautified = beautify_js(raw_text)
-        bundler = detect_bundler(raw_text, url=src)
+        mod_spans, mods_total, mods_truncated = index_webpack_modules(beautified.lines)
+        modules = [m.to_dict() for m in mod_spans]
+        bundler = detect_bundler(raw_text, url=src, modules_found=mods_total)
         chunks = discover_lazy_chunks(raw_text, base_url=src)
-        modules = [m.to_dict() for m in index_webpack_modules(beautified.lines)]
+        obf = detect_obfuscation(raw_text, beautified.lines)
 
         sm_files: dict[str, str] = {}
         sm_url = ""
@@ -156,7 +404,7 @@ class SWJREngine:
             elif sm_kind == "url" and sm_ref:
                 sm_url = sm_ref
                 try:
-                    sm_raw, _ = await self._fetch_text(sm_ref, headers=headers)
+                    sm_raw, _, _, _ = await self._fetch_text(sm_ref, headers=headers)
                     sm_files = parse_sourcemap_json(sm_raw)
                 except Exception:
                     sm_files = {}
@@ -169,9 +417,12 @@ class SWJREngine:
         outline = build_semantic_outline(
             beautified.lines,
             bundler=bundler,
-            modules_count=len(modules),
+            modules=modules,
+            modules_total=mods_total,
+            modules_truncated=mods_truncated,
             chunks_count=len(chunks),
             sourcemap_files_count=len(sm_files),
+            obfuscation=obf,
         )
         self.store.save_bundle(
             bundle_id=bundle_id,
@@ -189,7 +440,7 @@ class SWJREngine:
             sourcemap_url=sm_url,
             sourcemap_files=sm_files,
         )
-        return {
+        res = {
             "ok": True,
             "cached": False,
             "bundle_id": bundle_id,
@@ -200,46 +451,207 @@ class SWJREngine:
             "beautified_lines": beautified.beautified_lines,
             "was_minified": beautified.was_minified,
             "modules_indexed": len(modules),
+            "modules_total": mods_total,
+            "modules_truncated": mods_truncated,
             "lazy_chunks_found": len(chunks),
             "sourcemap_files": len(sm_files),
-            "next_hint": self._build_next_hint(bundle_id, len(sm_files), len(chunks)),
+            "obfuscated": bool(obf.get("obfuscated", False)),
+            "next_hint": self._build_next_hint(bundle_id, len(sm_files), len(chunks), len(modules)),
+        }
+        if obf.get("obfuscated"):
+            res["obfuscation_warning"] = obf.get("reason")
+        return res
+
+    async def load_many(
+        self,
+        sources: list[str],
+        *,
+        fetch_sourcemap: bool = True,
+        headers: dict[str, str] | None = None,
+        force: bool = False,
+        concurrency: int = 4,
+    ) -> dict[str, Any]:
+        """Load up to 25 JS/HTML sources in parallel with bounded concurrency."""
+        if not sources:
+            raise SWJRError("INVALID_ARGUMENT", "sources list must not be empty.")
+        batch = [str(s).strip() for s in sources[:25] if str(s).strip()]
+        sem = asyncio.Semaphore(max(1, min(8, int(concurrency))))
+
+        async def _one(s: str) -> dict[str, Any]:
+            async with sem:
+                try:
+                    return await self.load(s, fetch_sourcemap=fetch_sourcemap, headers=headers, force=force)
+                except SWJRError as exc:
+                    return {**exc.to_dict(), "source": s}
+                except Exception as exc:
+                    return {"ok": False, "error_code": "LOAD_FAILED", "message": str(exc), "source": s}
+
+        results = await asyncio.gather(*(_one(s) for s in batch))
+        succeeded = [r for r in results if r.get("ok")]
+        failed = [r for r in results if not r.get("ok")]
+        return {
+            "ok": True,
+            "requested": len(sources),
+            "processed": len(batch),
+            "truncated": len(sources) > 25,
+            "succeeded_count": len(succeeded),
+            "failed_count": len(failed),
+            "results": results,
         }
 
     @staticmethod
-    def _build_next_hint(bundle_id: str, sm_count: int, chunk_count: int) -> str:
+    def _build_next_hint(bundle_id: str, sm_count: int, chunk_count: int, mod_count: int = 0) -> str:
         bits = [f"Call swjr_outline(bundle_id='{bundle_id}') for a compact Table of Contents"]
         if sm_count > 0:
             bits.append(f"or swjr_sourcemap_tree(bundle_id='{bundle_id}') to browse {sm_count} original source files")
+        if mod_count > 0:
+            bits.append(f"or swjr_modules(bundle_id='{bundle_id}') to list {mod_count} indexed modules")
         if chunk_count > 0:
             bits.append(f"or swjr_chunks(bundle_id='{bundle_id}') to inspect {chunk_count} lazy chunks")
         return "; ".join(bits) + "."
 
     def _require_bundle(self, bundle_id: str) -> dict[str, Any]:
-        row = self.store.get_bundle(bundle_id)
+        bid = (bundle_id or "").strip()
+        row = self.store.get_bundle(bid)
         if not row:
-            raise ValueError(f"Unknown bundle_id '{bundle_id}'. Call swjr_load(source) first.")
+            known = [b["bundle_id"] for b in self.store.list_bundles()[:6]]
+            hint = (
+                f"Known cached bundle_ids: {known}."
+                if known
+                else "No bundles are cached yet. Call swjr_load(source) first."
+            )
+            raise SWJRError("BUNDLE_NOT_FOUND", f"Unknown bundle_id '{bid}'.", hint=hint)
         return row
 
-    def outline(self, bundle_id: str) -> dict[str, Any]:
+    def outline(
+        self,
+        bundle_id: str,
+        *,
+        section: str = "all",
+        offset: int = 0,
+        limit: int = 25,
+        detail: str = "minimal",
+    ) -> dict[str, Any]:
+        """Return a token-budgeted semantic outline or paginate a specific section."""
         row = self._require_bundle(bundle_id)
         out = json.loads(row["outline_json"] or "{}")
+        sec = (section or "all").strip().lower()
+        off = max(0, int(offset))
+        cap = max(1, min(200, int(limit)))
+
+        section_map = {
+            "routes": ("api_routes", "api_routes_total"),
+            "api_routes": ("api_routes", "api_routes_total"),
+            "symbols": ("symbols", "symbols_total"),
+            "exports": ("module_exports", "module_exports_total"),
+            "module_exports": ("module_exports", "module_exports_total"),
+            "graphql": ("graphql_ops", "graphql_ops_total"),
+            "graphql_ops": ("graphql_ops", "graphql_ops_total"),
+            "flags": ("role_and_feature_flags", "role_and_feature_flags_total"),
+            "role_and_feature_flags": ("role_and_feature_flags", "role_and_feature_flags_total"),
+            "dom": ("dom_and_message_handlers", "dom_and_message_handlers_total"),
+            "dom_and_message_handlers": ("dom_and_message_handlers", "dom_and_message_handlers_total"),
+        }
+
+        if sec != "all":
+            if sec not in section_map:
+                raise SWJRError(
+                    "INVALID_SECTION",
+                    f"Unknown outline section '{section}'.",
+                    hint="Use section='all', 'routes', 'symbols', 'exports', 'graphql', 'flags', or 'dom'.",
+                )
+            key, total_key = section_map[sec]
+            full_list = list(out.get(key) or [])
+            total = int(out.get(total_key) or len(full_list))
+            page = full_list[off : off + cap]
+            truncated = (off + len(page)) < len(full_list)
+            return {
+                "ok": True,
+                "bundle_id": bundle_id,
+                "section": key,
+                "offset": off,
+                "limit": cap,
+                "total": total,
+                "returned": len(page),
+                "truncated": truncated,
+                "next_offset": (off + len(page)) if truncated else None,
+                "items": page,
+            }
+
+        # section == "all": keep minimal strictly under ~1K tokens with truthful totals & truncation flags
+        is_full = (detail or "minimal").strip().lower() == "full"
+        sym_cap = cap if is_full else min(15, cap)
+        route_cap = cap if is_full else min(20, cap)
+        exp_cap = cap if is_full else min(15, cap)
+        small_cap = cap if is_full else min(10, cap)
+
+        symbols_all = list(out.get("symbols") or [])
+        routes_all = list(out.get("api_routes") or [])
+        exports_all = list(out.get("module_exports") or [])
+        gql_all = list(out.get("graphql_ops") or [])
+        flags_all = list(out.get("role_and_feature_flags") or [])
+        dom_all = list(out.get("dom_and_message_handlers") or [])
+
+        symbols_slice = symbols_all[:sym_cap]
+        routes_slice = routes_all[:route_cap]
+        exports_slice = exports_all[:exp_cap]
+        gql_slice = gql_all[:small_cap]
+        flags_slice = flags_all[:small_cap]
+        dom_slice = dom_all[:small_cap]
+
         return {
             "ok": True,
             "bundle_id": bundle_id,
             "source": row["source"],
             "raw_bytes": row["raw_bytes"],
             "was_minified": bool(row["was_minified"]),
-            **out,
-            "next_hint": f"Use swjr_search(bundle_id='{bundle_id}', query=...) or swjr_extract(bundle_id='{bundle_id}', line=...) to inspect specific code.",
+            "detail": "full" if is_full else "minimal",
+            "bundler": out.get("bundler", row["bundler"]),
+            "total_lines": out.get("total_lines", row["beautified_lines"]),
+            "modules_indexed": out.get("modules_indexed", out.get("modules_count", 0)),
+            "modules_total": out.get("modules_total", out.get("modules_count", 0)),
+            "modules_truncated": bool(out.get("modules_truncated", False)),
+            "lazy_chunks_count": out.get("lazy_chunks_count", 0),
+            "sourcemap_files_count": out.get("sourcemap_files_count", 0),
+            "obfuscation": out.get("obfuscation") or {"obfuscated": False},
+            "symbols_total": int(out.get("symbols_total") or len(symbols_all)),
+            "symbols_truncated": len(symbols_all) > len(symbols_slice),
+            "symbols": symbols_slice,
+            "module_exports_total": int(out.get("module_exports_total") or len(exports_all)),
+            "module_exports_truncated": len(exports_all) > len(exports_slice),
+            "module_exports": exports_slice,
+            "api_routes_total": int(out.get("api_routes_total") or len(routes_all)),
+            "api_routes_truncated": len(routes_all) > len(routes_slice),
+            "api_routes": routes_slice,
+            "graphql_ops_total": int(out.get("graphql_ops_total") or len(gql_all)),
+            "graphql_ops_truncated": len(gql_all) > len(gql_slice),
+            "graphql_ops": gql_slice,
+            "role_and_feature_flags_total": int(out.get("role_and_feature_flags_total") or len(flags_all)),
+            "role_and_feature_flags_truncated": len(flags_all) > len(flags_slice),
+            "role_and_feature_flags": flags_slice,
+            "dom_and_message_handlers_total": int(out.get("dom_and_message_handlers_total") or len(dom_all)),
+            "dom_and_message_handlers_truncated": len(dom_all) > len(dom_slice),
+            "dom_and_message_handlers": dom_slice,
+            "next_hint": (
+                f"Paginate any truncated section with swjr_outline(bundle_id='{bundle_id}', section='routes', offset=20, limit=50), "
+                f"or inspect code with swjr_search / swjr_extract."
+            ),
         }
 
-    def read(self, bundle_id: str, *, start_line: int = 1, max_lines: int = 100, max_line_chars: int = 420) -> dict[str, Any]:
+    def read(
+        self,
+        bundle_id: str,
+        *,
+        start_line: int = 1,
+        max_lines: int = 100,
+        max_line_chars: int = 420,
+    ) -> dict[str, Any]:
         row = self._require_bundle(bundle_id)
         lines = str(row["beautified_text"]).splitlines()
         total = len(lines)
         start = max(1, min(total or 1, int(start_line)))
         cap = max(1, min(250, int(max_lines)))
-        lcap = max(120, min(2000, int(max_line_chars)))
+        lcap = max(120, min(4000, int(max_line_chars)))
         slice_lines = lines[start - 1 : start - 1 + cap]
         end = start + len(slice_lines) - 1 if slice_lines else start
 
@@ -259,63 +671,98 @@ class SWJREngine:
             "code": numbered,
         }
 
+    @staticmethod
+    def _compile_query(query: str, *, regex: bool, case_sensitive: bool) -> re.Pattern[str]:
+        q = (query or "").strip()
+        if not q:
+            raise SWJRError("INVALID_ARGUMENT", "query is required.")
+        flags = 0 if case_sensitive else re.IGNORECASE
+        try:
+            return re.compile(q, flags) if regex else re.compile(re.escape(q), flags)
+        except re.error as exc:
+            raise SWJRError(
+                "INVALID_REGEX",
+                f"Invalid regular expression '{q}': {exc}",
+                hint="Fix the regex syntax or set regex=False for literal substring search.",
+            ) from exc
+
+    @staticmethod
+    def _window_line(ln: str, lcap: int, match_pos: int | None = None) -> str:
+        if len(ln) <= lcap:
+            return ln
+        if match_pos is None:
+            return f"{ln[:lcap]} …[+{len(ln) - lcap} chars]"
+        half = lcap // 2
+        lo_c = max(0, match_pos - half)
+        hi_c = min(len(ln), lo_c + lcap)
+        prefix = "…" if lo_c > 0 else ""
+        suffix = f"…[+{len(ln) - hi_c} chars]" if hi_c < len(ln) else ""
+        return f"{prefix}{ln[lo_c:hi_c]}{suffix}"
+
     def search(
         self,
         bundle_id: str,
         query: str,
         *,
         regex: bool = False,
+        case_sensitive: bool = False,
         context_lines: int = 4,
+        offset: int = 0,
         limit: int = 20,
         max_line_chars: int = 360,
     ) -> dict[str, Any]:
+        """Exact line-by-line search with truthful occurrence counts, pagination, and zero silent overlap drops."""
         row = self._require_bundle(bundle_id)
-        q = (query or "").strip()
-        if not q:
-            raise ValueError("query is required")
+        pat = self._compile_query(query, regex=regex, case_sensitive=case_sensitive)
         lines = str(row["beautified_text"]).splitlines()
         n = len(lines)
         ctx = max(0, min(12, int(context_lines)))
-        cap = max(1, min(50, int(limit)))
-        lcap = max(120, min(1200, int(max_line_chars)))
-        pat = re.compile(q, re.IGNORECASE) if regex else re.compile(re.escape(q), re.IGNORECASE)
+        off = max(0, int(offset))
+        cap = max(1, min(100, int(limit)))
+        lcap = max(120, min(4000, int(max_line_chars)))
 
-        def _window_line(ln: str, match_pos: int | None = None) -> str:
-            if len(ln) <= lcap:
-                return ln
-            if match_pos is None:
-                return f"{ln[:lcap]} …[+{len(ln) - lcap} chars]"
-            half = lcap // 2
-            lo_c = max(0, match_pos - half)
-            hi_c = min(len(ln), lo_c + lcap)
-            prefix = "…" if lo_c > 0 else ""
-            suffix = f"…[+{len(ln) - hi_c} chars]" if hi_c < len(ln) else ""
-            return f"{prefix}{ln[lo_c:hi_c]}{suffix}"
-
-        matches: list[dict[str, Any]] = []
-        last_end = -1
+        occurrences_total = 0
+        matched_entries: list[tuple[int, list[int]]] = []
         for idx, ln in enumerate(lines):
-            m = pat.search(ln)
-            if m:
-                lo = max(0, idx - ctx)
-                hi = min(n, idx + ctx + 1)
-                if lo <= last_end and matches:
-                    continue
-                last_end = hi - 1
-                snippet = "\n".join(
-                    f"{k + 1}: {_window_line(lines[k], m.start() if k == idx else None)}"
-                    for k in range(lo, hi)
-                )
-                matches.append({"line": idx + 1, "col": m.start() + 1, "snippet": snippet})
-                if len(matches) >= cap:
-                    break
+            hits_on_line = [m.start() for m in pat.finditer(ln)]
+            if hits_on_line:
+                occurrences_total += len(hits_on_line)
+                matched_entries.append((idx, hits_on_line))
 
+        matched_lines_total = len(matched_entries)
+        page_entries = matched_entries[off : off + cap]
+        matches: list[dict[str, Any]] = []
+        for idx, cols in page_entries:
+            lo = max(0, idx - ctx)
+            hi = min(n, idx + ctx + 1)
+            snippet = "\n".join(
+                f"{k + 1}: {self._window_line(lines[k], lcap, cols[0] if k == idx else None)}"
+                for k in range(lo, hi)
+            )
+            matches.append(
+                {
+                    "line": idx + 1,
+                    "col": cols[0] + 1,
+                    "cols": [c + 1 for c in cols[:10]],
+                    "occurrences_on_line": len(cols),
+                    "snippet": snippet,
+                }
+            )
+
+        truncated = (off + len(matches)) < matched_lines_total
         return {
             "ok": True,
             "bundle_id": bundle_id,
-            "query": q,
+            "query": query.strip(),
             "regex": regex,
+            "case_sensitive": case_sensitive,
+            "occurrences_total": occurrences_total,
+            "matched_lines_total": matched_lines_total,
             "match_count": len(matches),
+            "offset": off,
+            "limit": cap,
+            "truncated": truncated,
+            "next_offset": (off + len(matches)) if truncated else None,
             "matches": matches,
             "next_hint": (
                 f"Call swjr_extract(bundle_id='{bundle_id}', line={matches[0]['line']}) to read the full enclosing function."
@@ -324,31 +771,112 @@ class SWJREngine:
             ),
         }
 
-    def search_all(self, query: str, *, limit: int = 20) -> dict[str, Any]:
-        """Fast SQLite FTS5 search across EVERY loaded bundle and unpacked source-map file."""
-        q = (query or "").strip()
-        if not q:
-            raise ValueError("query is required")
-        rows = self.store.fts_search(q, limit=limit)
-        pat = re.compile(re.escape(q), re.IGNORECASE)
+    def search_all(
+        self,
+        query: str,
+        *,
+        bundle_id: str | None = None,
+        regex: bool = False,
+        case_sensitive: bool = False,
+        limit: int = 20,
+        max_line_chars: int = 360,
+    ) -> dict[str, Any]:
+        """Cross-bundle search using FTS5 recall + strict exact/regex line post-filtering (0 false positives)."""
+        pat = self._compile_query(query, regex=regex, case_sensitive=case_sensitive)
+        if bundle_id:
+            self._require_bundle(bundle_id)
+        cap = max(1, min(100, int(limit)))
+        lcap = max(120, min(4000, int(max_line_chars)))
+
         hits: list[dict[str, Any]] = []
-        for r in rows:
-            block_lines = str(r["content"]).splitlines()
-            base_line = int(r["start_line"] or 1)
-            matched_idx = next((i for i, l in enumerate(block_lines) if pat.search(l)), 0)
-            lo = max(0, matched_idx - 2)
-            hi = min(len(block_lines), matched_idx + 4)
-            snippet = "\n".join(f"{base_line + k}: {block_lines[k]}" for k in range(lo, hi))
-            hits.append(
-                {
-                    "bundle_id": r["bundle_id"],
-                    "source_kind": r["source_kind"],
-                    "file_path": r["file_path"] or None,
-                    "line": base_line + matched_idx,
-                    "snippet": snippet,
-                }
-            )
-        return {"ok": True, "query": q, "hit_count": len(hits), "hits": hits}
+        seen_keys: set[tuple[str, str, str | None, int]] = set()
+        has_more = False
+
+        # Fast path: FTS5 candidate recall -> strict exact post-filter per line
+        used_fts = False
+        if not regex:
+            fts_rows = self.store.fts_search(query, bundle_id=bundle_id, limit=max(120, cap * 8))
+            if fts_rows:
+                used_fts = True
+                for r in fts_rows:
+                    block_lines = str(r["content"]).splitlines()
+                    base_line = int(r["start_line"] or 1)
+                    for i, ln in enumerate(block_lines):
+                        m = pat.search(ln)
+                        if not m:
+                            continue
+                        abs_line = base_line + i
+                        key = (str(r["bundle_id"]), str(r["source_kind"]), r["file_path"] or None, abs_line)
+                        if key in seen_keys:
+                            continue
+                        seen_keys.add(key)
+                        if len(hits) >= cap:
+                            has_more = True
+                            break
+                        lo = max(0, i - 2)
+                        hi = min(len(block_lines), i + 4)
+                        snippet = "\n".join(
+                            f"{base_line + k}: {self._window_line(block_lines[k], lcap, m.start() if k == i else None)}"
+                            for k in range(lo, hi)
+                        )
+                        hits.append(
+                            {
+                                "bundle_id": r["bundle_id"],
+                                "source_kind": r["source_kind"],
+                                "file_path": r["file_path"] or None,
+                                "line": abs_line,
+                                "col": m.start() + 1,
+                                "snippet": snippet,
+                            }
+                        )
+                    if has_more:
+                        break
+
+        # Exact direct scan for regex queries or when FTS5 had no tokenizable terms / missed substrings
+        if regex or (not used_fts):
+            for doc in self.store.iter_bundle_texts(bundle_id=bundle_id):
+                d_lines = doc["text"].splitlines()
+                for idx, ln in enumerate(d_lines):
+                    m = pat.search(ln)
+                    if not m:
+                        continue
+                    abs_line = idx + 1
+                    key = (doc["bundle_id"], doc["source_kind"], doc["file_path"], abs_line)
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    if len(hits) >= cap:
+                        has_more = True
+                        break
+                    lo = max(0, idx - 2)
+                    hi = min(len(d_lines), idx + 4)
+                    snippet = "\n".join(
+                        f"{k + 1}: {self._window_line(d_lines[k], lcap, m.start() if k == idx else None)}"
+                        for k in range(lo, hi)
+                    )
+                    hits.append(
+                        {
+                            "bundle_id": doc["bundle_id"],
+                            "source_kind": doc["source_kind"],
+                            "file_path": doc["file_path"],
+                            "line": abs_line,
+                            "col": m.start() + 1,
+                            "snippet": snippet,
+                        }
+                    )
+                if has_more:
+                    break
+
+        return {
+            "ok": True,
+            "query": query.strip(),
+            "regex": regex,
+            "case_sensitive": case_sensitive,
+            "bundle_id": bundle_id,
+            "hit_count": len(hits),
+            "truncated": has_more,
+            "hits": hits,
+        }
 
     def extract(
         self,
@@ -365,9 +893,17 @@ class SWJREngine:
         if symbol and target_line is None:
             target_line = find_symbol_definition_line(lines, symbol)
             if target_line is None:
-                raise ValueError(f"Symbol '{symbol}' not found in bundle '{bundle_id}'. Try swjr_search().")
+                raise SWJRError(
+                    "SYMBOL_NOT_FOUND",
+                    f"Symbol '{symbol}' not found in bundle '{bundle_id}'.",
+                    hint=f"Run swjr_search(bundle_id='{bundle_id}', query='{symbol}') to find its exact line, then call swjr_extract(line=...).",
+                )
         if target_line is None:
-            raise ValueError("Provide either symbol or line for swjr_extract.")
+            raise SWJRError(
+                "INVALID_ARGUMENT",
+                "Provide either symbol or line for swjr_extract.",
+                hint="Example: swjr_extract(bundle_id='...', symbol='sendEmailCode') or swjr_extract(bundle_id='...', line=26194).",
+            )
         block = extract_balanced_block(
             lines,
             start_line=target_line,
@@ -376,14 +912,65 @@ class SWJREngine:
         )
         return {"ok": True, "bundle_id": bundle_id, "symbol": symbol or None, **block}
 
+    def modules(
+        self,
+        bundle_id: str,
+        *,
+        query: str = "",
+        offset: int = 0,
+        limit: int = 40,
+    ) -> dict[str, Any]:
+        """List indexed Webpack/bundler modules with spans, real exports, and imports."""
+        row = self._require_bundle(bundle_id)
+        mods = json.loads(row["modules_json"] or "[]")
+        out = json.loads(row["outline_json"] or "{}")
+        q = (query or "").strip().lower()
+        if q:
+            filtered = [
+                m
+                for m in mods
+                if q in str(m.get("module_id", "")).lower()
+                or any(q in str(e).lower() for e in (m.get("exports") or []))
+                or any(q in str(i).lower() for i in (m.get("imports") or []))
+            ]
+        else:
+            filtered = mods
+        off = max(0, int(offset))
+        cap = max(1, min(200, int(limit)))
+        page = filtered[off : off + cap]
+        truncated = (off + len(page)) < len(filtered)
+        return {
+            "ok": True,
+            "bundle_id": bundle_id,
+            "modules_indexed": len(mods),
+            "modules_total": int(out.get("modules_total") or len(mods)),
+            "modules_truncated": bool(out.get("modules_truncated", False)),
+            "filtered_total": len(filtered),
+            "offset": off,
+            "limit": cap,
+            "truncated": truncated,
+            "next_offset": (off + len(page)) if truncated else None,
+            "modules": page,
+        }
+
     def module(self, bundle_id: str, module_id: str, *, max_lines: int = 140) -> dict[str, Any]:
-        """Jump straight to an indexed Webpack/bundler module by its ID (e.g. '4821')."""
+        """Jump straight to an indexed Webpack/bundler module by its ID (e.g. '72505')."""
         row = self._require_bundle(bundle_id)
         mods = json.loads(row["modules_json"] or "[]")
         want = str(module_id).strip()
         hit = next((m for m in mods if str(m.get("module_id")) == want), None)
         if not hit:
-            raise ValueError(f"Module '{want}' not found in bundle '{bundle_id}' ({len(mods)} modules indexed).")
+            sample = [str(m.get("module_id")) for m in mods[:10]]
+            hint = (
+                f"Sample valid module_ids: {sample}. Call swjr_modules(bundle_id='{bundle_id}') to list all {len(mods)} indexed modules."
+                if mods
+                else f"No bundler modules were indexed in '{bundle_id}'. Use swjr_outline or swjr_search instead."
+            )
+            raise SWJRError(
+                "MODULE_NOT_FOUND",
+                f"Module '{want}' not found in bundle '{bundle_id}' ({len(mods)} modules indexed).",
+                hint=hint,
+            )
         lines = tuple(str(row["beautified_text"]).splitlines())
         start = int(hit["start_line"])
         end = min(int(hit["end_line"]), start + max(10, min(250, int(max_lines))) - 1)
@@ -395,19 +982,24 @@ class SWJREngine:
             "start_line": start,
             "end_line": end,
             "total_module_lines": int(hit.get("line_count") or (end - start + 1)),
+            "exports": hit.get("exports") or [],
             "imports": hit.get("imports") or [],
             "code": code,
         }
 
     def references(self, bundle_id: str, symbol: str, *, context_lines: int = 2, limit: int = 25) -> dict[str, Any]:
         row = self._require_bundle(bundle_id)
+        sym = (symbol or "").strip()
+        if not sym:
+            raise SWJRError("INVALID_ARGUMENT", "symbol is required.")
         lines = tuple(str(row["beautified_text"]).splitlines())
-        refs = find_symbol_references(lines, symbol, context_lines=context_lines, limit=limit)
-        return {"ok": True, "bundle_id": bundle_id, "symbol": symbol, "reference_count": len(refs), "references": refs}
+        refs = find_symbol_references(lines, sym, context_lines=context_lines, limit=limit)
+        return {"ok": True, "bundle_id": bundle_id, "symbol": sym, "reference_count": len(refs), "references": refs}
 
     def chunks(self, bundle_id: str) -> dict[str, Any]:
         row = self._require_bundle(bundle_id)
         ch = json.loads(row["chunks_json"] or "[]")
+        loadable = [c for c in ch if c.get("url")]
         return {
             "ok": True,
             "bundle_id": bundle_id,
@@ -415,10 +1007,46 @@ class SWJREngine:
             "chunk_count": len(ch),
             "chunks": ch,
             "next_hint": (
-                f"Call swjr_load(source='{ch[0]['url']}') to load and index any lazy chunk."
-                if ch
-                else "No lazy chunk references found in this bundle."
+                f"Call swjr_load(source='{loadable[0]['url']}') or swjr_load_many(...) to index lazy chunks."
+                if loadable
+                else (
+                    "Lazy chunk IDs discovered (no full URL template resolved); check the runtime bundle for chunk URL mapping."
+                    if ch
+                    else "No lazy chunk references found in this bundle."
+                )
             ),
+        }
+
+    def diff(self, bundle_id_a: str, bundle_id_b: str) -> dict[str, Any]:
+        """Compare two loaded bundles (e.g. old vs new deploy) across routes, exports, symbols, and chunks."""
+        row_a = self._require_bundle(bundle_id_a)
+        row_b = self._require_bundle(bundle_id_b)
+        out_a = json.loads(row_a["outline_json"] or "{}")
+        out_b = json.loads(row_b["outline_json"] or "{}")
+        ch_a = {c.get("url") or c.get("chunk_id") for c in json.loads(row_a["chunks_json"] or "[]")}
+        ch_b = {c.get("url") or c.get("chunk_id") for c in json.loads(row_b["chunks_json"] or "[]")}
+
+        routes_a = {r["route"] for r in (out_a.get("api_routes") or []) if isinstance(r, dict) and r.get("route")}
+        routes_b = {r["route"] for r in (out_b.get("api_routes") or []) if isinstance(r, dict) and r.get("route")}
+        syms_a = {s["name"] for s in (out_a.get("symbols") or []) if isinstance(s, dict) and s.get("name")}
+        syms_b = {s["name"] for s in (out_b.get("symbols") or []) if isinstance(s, dict) and s.get("name")}
+        exp_a = {e["export"] for e in (out_a.get("module_exports") or []) if isinstance(e, dict) and e.get("export")}
+        exp_b = {e["export"] for e in (out_b.get("module_exports") or []) if isinstance(e, dict) and e.get("export")}
+
+        return {
+            "ok": True,
+            "bundle_id_a": bundle_id_a,
+            "bundle_id_b": bundle_id_b,
+            "raw_bytes_delta": int(row_b["raw_bytes"]) - int(row_a["raw_bytes"]),
+            "beautified_lines_delta": int(row_b["beautified_lines"]) - int(row_a["beautified_lines"]),
+            "routes_added": sorted(routes_b - routes_a)[:100],
+            "routes_removed": sorted(routes_a - routes_b)[:100],
+            "exports_added": sorted(exp_b - exp_a)[:100],
+            "exports_removed": sorted(exp_a - exp_b)[:100],
+            "symbols_added": sorted(syms_b - syms_a)[:100],
+            "symbols_removed": sorted(syms_a - syms_b)[:100],
+            "chunks_added": sorted(str(x) for x in (ch_b - ch_a) if x)[:100],
+            "chunks_removed": sorted(str(x) for x in (ch_a - ch_b) if x)[:100],
         }
 
     def sourcemap_tree(self, bundle_id: str, *, include_node_modules: bool = False) -> dict[str, Any]:
@@ -448,7 +1076,11 @@ class SWJREngine:
         self._require_bundle(bundle_id)
         body = self.store.get_sourcemap_file(bundle_id, file_path)
         if body is None:
-            raise ValueError(f"Source-map file '{file_path}' not found in bundle '{bundle_id}'.")
+            raise SWJRError(
+                "SOURCEMAP_FILE_NOT_FOUND",
+                f"Source-map file '{file_path}' not found in bundle '{bundle_id}'.",
+                hint=f"Call swjr_sourcemap_tree(bundle_id='{bundle_id}') to list available files.",
+            )
         lines = body.splitlines()
         total = len(lines)
         start = max(1, min(total or 1, int(start_line)))

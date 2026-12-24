@@ -237,7 +237,7 @@ class SWJRStore:
                     WHERE bundle_id = ? AND js_fts MATCH ?
                     LIMIT ?
                     """,
-                    (bundle_id, fts_q, max(1, min(100, int(limit)))),
+                    (bundle_id, fts_q, max(1, min(400, int(limit)))),
                 ).fetchall()
             else:
                 rows = conn.execute(
@@ -247,9 +247,49 @@ class SWJRStore:
                     WHERE js_fts MATCH ?
                     LIMIT ?
                     """,
-                    (fts_q, max(1, min(100, int(limit)))),
+                    (fts_q, max(1, min(400, int(limit)))),
                 ).fetchall()
         return [dict(r) for r in rows]
+
+    def iter_bundle_texts(self, *, bundle_id: str | None = None) -> list[dict[str, Any]]:
+        """Return bundle beautified texts (and non-node_modules sourcemap files) for exact/regex search."""
+        items: list[dict[str, Any]] = []
+        with self._connect() as conn:
+            if bundle_id:
+                b_rows = conn.execute(
+                    "SELECT bundle_id, beautified_text FROM bundle WHERE bundle_id=?",
+                    (bundle_id,),
+                ).fetchall()
+                s_rows = conn.execute(
+                    "SELECT bundle_id, file_path, content FROM sourcemap_file WHERE bundle_id=? AND file_path NOT LIKE '%node_modules/%'",
+                    (bundle_id,),
+                ).fetchall()
+            else:
+                b_rows = conn.execute(
+                    "SELECT bundle_id, beautified_text FROM bundle ORDER BY loaded_at DESC"
+                ).fetchall()
+                s_rows = conn.execute(
+                    "SELECT bundle_id, file_path, content FROM sourcemap_file WHERE file_path NOT LIKE '%node_modules/%'"
+                ).fetchall()
+        for r in b_rows:
+            items.append(
+                {
+                    "bundle_id": str(r["bundle_id"]),
+                    "source_kind": "bundle",
+                    "file_path": None,
+                    "text": str(r["beautified_text"] or ""),
+                }
+            )
+        for r in s_rows:
+            items.append(
+                {
+                    "bundle_id": str(r["bundle_id"]),
+                    "source_kind": "sourcemap",
+                    "file_path": str(r["file_path"]),
+                    "text": str(r["content"] or ""),
+                }
+            )
+        return items
 
     def delete_bundle(self, bundle_id: str) -> bool:
         with self._connect() as conn:
