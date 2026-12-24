@@ -85,16 +85,24 @@ class SWJREngine:
         elif src.startswith(("http://", "https://")):
             raw_text, ctype = await self._fetch_text(src, headers=headers)
             if "text/html" in ctype or raw_text[:512].lstrip().lower().startswith(("<!doctype html", "<html")):
-                scripts = discover_html_scripts(raw_text, src)
+                scripts_info = discover_html_scripts(raw_text, src)
+                first_party = scripts_info["first_party"]
+                third_party = scripts_info["third_party"]
+                all_scripts = scripts_info["all"]
+                primary = first_party[0] if first_party else (all_scripts[0] if all_scripts else "")
                 return {
                     "ok": True,
                     "kind": "html_page",
                     "source": src,
-                    "scripts_found": len(scripts),
-                    "scripts": scripts[:60],
+                    "scripts_found": len(all_scripts),
+                    "first_party_count": len(first_party),
+                    "third_party_count": len(third_party),
+                    "first_party_scripts": first_party[:50],
+                    "third_party_scripts": third_party[:20],
+                    "scripts": all_scripts[:60],
                     "next_hint": (
-                        f"Call swjr_load(source='{scripts[0]}') to load and index a JS bundle."
-                        if scripts
+                        f"Call swjr_load(source='{primary}') to load and index the primary first-party JS bundle."
+                        if primary
                         else "No external <script src> tags found on this HTML page."
                     ),
                 }
@@ -225,15 +233,20 @@ class SWJREngine:
             "next_hint": f"Use swjr_search(bundle_id='{bundle_id}', query=...) or swjr_extract(bundle_id='{bundle_id}', line=...) to inspect specific code.",
         }
 
-    def read(self, bundle_id: str, *, start_line: int = 1, max_lines: int = 100) -> dict[str, Any]:
+    def read(self, bundle_id: str, *, start_line: int = 1, max_lines: int = 100, max_line_chars: int = 420) -> dict[str, Any]:
         row = self._require_bundle(bundle_id)
         lines = str(row["beautified_text"]).splitlines()
         total = len(lines)
         start = max(1, min(total or 1, int(start_line)))
         cap = max(1, min(250, int(max_lines)))
+        lcap = max(120, min(2000, int(max_line_chars)))
         slice_lines = lines[start - 1 : start - 1 + cap]
         end = start + len(slice_lines) - 1 if slice_lines else start
-        numbered = "\n".join(f"{start + i}: {ln}" for i, ln in enumerate(slice_lines))
+
+        def _clip(ln: str) -> str:
+            return ln if len(ln) <= lcap else f"{ln[:lcap]} …[+{len(ln) - lcap} chars]"
+
+        numbered = "\n".join(f"{start + i}: {_clip(ln)}" for i, ln in enumerate(slice_lines))
         has_more = end < total
         return {
             "ok": True,
@@ -254,6 +267,7 @@ class SWJREngine:
         regex: bool = False,
         context_lines: int = 4,
         limit: int = 20,
+        max_line_chars: int = 360,
     ) -> dict[str, Any]:
         row = self._require_bundle(bundle_id)
         q = (query or "").strip()
@@ -263,20 +277,36 @@ class SWJREngine:
         n = len(lines)
         ctx = max(0, min(12, int(context_lines)))
         cap = max(1, min(50, int(limit)))
+        lcap = max(120, min(1200, int(max_line_chars)))
         pat = re.compile(q, re.IGNORECASE) if regex else re.compile(re.escape(q), re.IGNORECASE)
+
+        def _window_line(ln: str, match_pos: int | None = None) -> str:
+            if len(ln) <= lcap:
+                return ln
+            if match_pos is None:
+                return f"{ln[:lcap]} …[+{len(ln) - lcap} chars]"
+            half = lcap // 2
+            lo_c = max(0, match_pos - half)
+            hi_c = min(len(ln), lo_c + lcap)
+            prefix = "…" if lo_c > 0 else ""
+            suffix = f"…[+{len(ln) - hi_c} chars]" if hi_c < len(ln) else ""
+            return f"{prefix}{ln[lo_c:hi_c]}{suffix}"
 
         matches: list[dict[str, Any]] = []
         last_end = -1
         for idx, ln in enumerate(lines):
-            if pat.search(ln):
+            m = pat.search(ln)
+            if m:
                 lo = max(0, idx - ctx)
                 hi = min(n, idx + ctx + 1)
                 if lo <= last_end and matches:
-                    # Avoid spamming overlapping context windows for adjacent matches
                     continue
                 last_end = hi - 1
-                snippet = "\n".join(f"{k + 1}: {lines[k]}" for k in range(lo, hi))
-                matches.append({"line": idx + 1, "snippet": snippet})
+                snippet = "\n".join(
+                    f"{k + 1}: {_window_line(lines[k], m.start() if k == idx else None)}"
+                    for k in range(lo, hi)
+                )
+                matches.append({"line": idx + 1, "col": m.start() + 1, "snippet": snippet})
                 if len(matches) >= cap:
                     break
 
@@ -338,7 +368,12 @@ class SWJREngine:
                 raise ValueError(f"Symbol '{symbol}' not found in bundle '{bundle_id}'. Try swjr_search().")
         if target_line is None:
             raise ValueError("Provide either symbol or line for swjr_extract.")
-        block = extract_balanced_block(lines, start_line=target_line, max_lines=max_lines)
+        block = extract_balanced_block(
+            lines,
+            start_line=target_line,
+            max_lines=max_lines,
+            enclosing=(not bool(symbol)),
+        )
         return {"ok": True, "bundle_id": bundle_id, "symbol": symbol or None, **block}
 
     def module(self, bundle_id: str, module_id: str, *, max_lines: int = 140) -> dict[str, Any]:

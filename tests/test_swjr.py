@@ -221,3 +221,45 @@ def test_swjr_inline_base64_sourcemap_and_mcp_server_registration(tmp_path: Path
         "swjr_cache",
     }
     assert expected.issubset(tools)
+
+
+def test_real_world_regex_quotes_windowing_enclosing_extract_and_first_party_scripts(tmp_path: Path) -> None:
+    """Regression test for real-world production JS edge cases discovered on react.dev, ReactFlow, and Three.js."""
+    # 1. Regex literal containing single/double quotes MUST NOT desynchronize the beautifier!
+    code = (
+        'function sanitize(s){return s.replace(/["\']/g,"").replace(/[/\\\\]/g,"-");}'
+        + 'function processPayment(id){const tag="pay";return fetch(`/api/pay/${id}?t=${tag}`);}'
+        + 'const bigBlob="' + ("A" * 2000) + 'NEEDLE_TOKEN' + ("B" * 2000) + '";'
+    )
+    res = beautify_js(code)
+    assert res.was_minified is True
+    assert res.beautified_lines >= 6
+    assert any("processPayment" in ln for ln in res.lines)
+
+    eng = SWJREngine(db_path=tmp_path / "edge.db")
+    loaded = asyncio.run(eng.load("inline://realworld.min.js", inline_code=code))
+    bid = loaded["bundle_id"]
+
+    # 2. Search inside a 4,000-char data line MUST return a compact column-centered window, not 4,000 chars!
+    hits = eng.search(bid, "NEEDLE_TOKEN", context_lines=0)
+    assert hits["match_count"] == 1
+    assert "NEEDLE_TOKEN" in hits["matches"][0]["snippet"]
+    assert len(hits["matches"][0]["snippet"]) < 480
+
+    # 3. Enclosing extract from an inner line walks upward to the enclosing function header
+    pay_hit = eng.search(bid, "/api/pay/", context_lines=0)["matches"][0]["line"]
+    ext = eng.extract(bid, line=pay_hit)
+    assert "function processPayment" in ext["code"]
+    assert "/api/pay/" in ext["code"]
+
+    # 4. HTML script discovery ranks first-party app scripts ahead of Google Tag Manager
+    from swjr.chunks import discover_html_scripts
+
+    html = (
+        '<script src="https://www.googletagmanager.com/gtag/js?id=G-123"></script>'
+        '<script src="/_next/static/chunks/main.js"></script>'
+    )
+    scripts = discover_html_scripts(html, "https://app.example.com/")
+    assert scripts["first_party"] == ["https://app.example.com/_next/static/chunks/main.js"]
+    assert scripts["third_party"] == ["https://www.googletagmanager.com/gtag/js?id=G-123"]
+    assert scripts["all"][0] == scripts["first_party"][0]

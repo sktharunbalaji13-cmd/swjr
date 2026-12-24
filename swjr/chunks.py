@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 # Bundler fingerprint checks
 _WEBPACK_RE = re.compile(r"__webpack_require__|webpackChunk|webpackJsonp")
@@ -72,19 +72,48 @@ def detect_bundler(source: str, url: str = "") -> str:
     return "plain"
 
 
-def discover_html_scripts(html_text: str, base_url: str) -> list[str]:
-    """Extract resolved <script src=...> URLs from an HTML page."""
-    out: list[str] = []
+_THIRD_PARTY_ANALYTICS_HOSTS = (
+    "googletagmanager.com",
+    "google-analytics.com",
+    "doubleclick.net",
+    "segment.com",
+    "segment.io",
+    "mixpanel.com",
+    "hotjar.com",
+    "clarity.ms",
+    "sentry-cdn.com",
+    "facebook.net",
+    "intercomcdn.com",
+)
+
+
+def discover_html_scripts(html_text: str, base_url: str) -> dict[str, list[str]]:
+    """Extract resolved <script src=...> URLs, ranking first-party app bundles ahead of 3rd-party/analytics."""
+    base_host = (urlsplit(base_url).hostname or "").lower()
+    base_root = ".".join(base_host.split(".")[-2:]) if "." in base_host else base_host
+    first_party: list[str] = []
+    third_party: list[str] = []
     seen: set[str] = set()
     for m in _SCRIPT_SRC_RE.finditer(html_text or ""):
         raw = m.group(1).strip()
         if not raw or raw.startswith("data:"):
             continue
         full = urljoin(base_url, raw)
-        if full not in seen:
-            seen.add(full)
-            out.append(full)
-    return out
+        if full in seen:
+            continue
+        seen.add(full)
+        shost = (urlsplit(full).hostname or "").lower()
+        is_analytics = any(shost == h or shost.endswith("." + h) for h in _THIRD_PARTY_ANALYTICS_HOSTS)
+        is_same_site = bool(base_root and (shost == base_root or shost.endswith("." + base_root)))
+        if is_same_site and not is_analytics:
+            first_party.append(full)
+        else:
+            third_party.append(full)
+    return {
+        "first_party": first_party,
+        "third_party": third_party,
+        "all": first_party + third_party,
+    }
 
 
 def discover_lazy_chunks(source: str, base_url: str = "", *, limit: int = 120) -> list[dict[str, str]]:

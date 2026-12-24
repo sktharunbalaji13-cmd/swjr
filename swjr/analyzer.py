@@ -109,17 +109,42 @@ def build_semantic_outline(
     }
 
 
+def find_enclosing_block_start(lines: tuple[str, ...], line: int, *, max_walk_up: int = 80) -> int:
+    """Walk upward from ``line`` to find the enclosing function/class/module definition header."""
+    idx = max(0, min(len(lines) - 1, int(line) - 1))
+    # If the target line itself opens a block or defines a function, start right here
+    if _FUNC_DEF_RE.match(lines[idx]) or _METHOD_DEF_RE.match(lines[idx]) or lines[idx].rstrip().endswith("{"):
+        return idx + 1
+    balance = 0
+    for j in range(idx, max(-1, idx - max_walk_up), -1):
+        ln = lines[j]
+        if j < idx:
+            balance += ln.count("}") - ln.count("{")
+            if balance < 0 and (
+                _FUNC_DEF_RE.match(ln)
+                or _METHOD_DEF_RE.match(ln)
+                or "function" in ln
+                or "=>" in ln
+                or "class " in ln
+            ):
+                return j + 1
+    return idx + 1
+
+
 def extract_balanced_block(
     lines: tuple[str, ...],
     *,
     start_line: int,
     max_lines: int = 120,
+    max_line_chars: int = 420,
+    enclosing: bool = False,
 ) -> dict[str, Any]:
-    """Extract a balanced ``{ ... }`` code block starting at 1-indexed ``start_line``."""
+    """Extract a balanced ``{ ... }`` code block starting at 1-indexed ``start_line`` (or its enclosing function)."""
     n = len(lines)
     if n == 0:
         return {"start_line": 1, "end_line": 0, "code": "", "truncated": False}
-    idx = max(0, min(n - 1, int(start_line) - 1))
+    actual_start = find_enclosing_block_start(lines, start_line) if enclosing else start_line
+    idx = max(0, min(n - 1, int(actual_start) - 1))
     cap = max(5, min(250, int(max_lines)))
     depth = 0
     seen_open = False
@@ -127,7 +152,8 @@ def extract_balanced_block(
     end_idx = idx
     for j in range(idx, min(n, idx + cap)):
         ln = lines[j]
-        collected.append(f"{j + 1}: {ln}")
+        display = ln if len(ln) <= max_line_chars else f"{ln[:max_line_chars]} …[+{len(ln) - max_line_chars} chars]"
+        collected.append(f"{j + 1}: {display}")
         opens = ln.count("{")
         closes = ln.count("}")
         if opens > 0:
