@@ -40,8 +40,67 @@ _WEBPACK_CHUNK_MAP_RE = re.compile(
 )
 _CHUNK_ENSURE_RE = re.compile(r"""\b(?:__webpack_require__|[a-zA-Z_$]\w{0,3})\.e\(\s*["']?(\d{1,8}|[a-zA-Z0-9_-]{2,40})["']?\s*\)""")
 _WEBPACK_U_TEMPLATE_RE = re.compile(
-    r"""\.u\s*=\s*(?:function\s*\([^)]*\)\s*\{[^}]{0,260}?return\s*|(?:\([^)]*\)|[a-zA-Z_$])\s*=>\s*)([^;\n}]{4,220})"""
+    r"""\b(?:__webpack_require__|[A-Za-z_$]\w{0,3})\.u\s*=\s*(?:function\s*\([^)]*\)\s*\{|(?:\([^)]*\)|[A-Za-z_$]\w*)\s*=>\s*)"""
 )
+_WEBPACK_MINICSS_RE = re.compile(
+    r"""\b(?:__webpack_require__|[A-Za-z_$]\w{0,3})\.miniCssF\s*=\s*(?:function\s*\([^)]*\)\s*\{|(?:\([^)]*\)|[A-Za-z_$]\w*)\s*=>\s*)"""
+)
+_WEBPACK_PUBLIC_PATH_RE = re.compile(
+    r"""\b(?:__webpack_require__|[A-Za-z_$]\w{0,3})\.p\s*=\s*["']((?:https?://|/)[^"'\r\n]{1,200})["']"""
+)
+_U_TERNARY_JS_RE = re.compile(
+    r"""(?:\b(\d{1,6})\s*===?\s*[A-Za-z_$]\w*|\b[A-Za-z_$]\w*\s*===?\s*(\d{1,6}))\s*\?\s*["']([^"'\r\n]{3,200}\.m?js)["']"""
+)
+
+
+def _extract_func_body(raw: str, match: re.Match[str], *, max_len: int = 60_000) -> str:
+    """Extract ONLY the matched `.u=` / `.miniCssF=` function body so adjacent functions never bleed in."""
+    end = match.end()
+    limit = min(len(raw), end + max_len)
+    if end > 0 and raw[end - 1] == "{":
+        depth = 1
+        i = end
+        in_str: str | None = None
+        while i < limit and depth > 0:
+            ch = raw[i]
+            if in_str is not None:
+                if ch == "\\" and i + 1 < limit:
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+            else:
+                if ch in ("'", '"', "`"):
+                    in_str = ch
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+            i += 1
+        return raw[end:i]
+    # Arrow expression without braces: scan to top-level `;` or newline
+    depth = 0
+    i = end
+    in_str = None
+    while i < limit:
+        ch = raw[i]
+        if in_str is not None:
+            if ch == "\\" and i + 1 < limit:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+        else:
+            if ch in ("'", '"', "`"):
+                in_str = ch
+            elif ch in "({[":
+                depth += 1
+            elif ch in ")}]":
+                depth = max(0, depth - 1)
+            elif depth == 0 and ch in ";\n":
+                break
+        i += 1
+    return raw[end:i]
 
 # Webpack / Loadable / Rspack module definition on beautified line:
 # Captures module_id AND optional 3rd parameter name (the real runtime require function, e.g. `n`)
@@ -237,29 +296,66 @@ def discover_html_scripts(html_text: str, base_url: str = "") -> dict[str, Any]:
     }
 
 
-def discover_lazy_chunks(source: str, base_url: str = "", *, limit: int = 200) -> list[dict[str, str]]:
-    """Extract lazy-loaded JS chunks across Webpack, Modern.js/Loadable, Next.js, Vite, and dynamic import()."""
-    chunks: list[dict[str, str]] = []
+def discover_lazy_chunks(source: str, base_url: str = "", *, limit: int = 300) -> list[dict[str, Any]]:
+    """Extract lazy-loaded JS chunks across Webpack, Modern.js/Loadable, Next.js, Vite, and dynamic import().
+
+    Parses runtime ``.u = function(e){ ... }`` ternaries & hash maps strictly inside ``.u =`` (resolving
+    against runtime ``.p`` publicPath when present) and separates ``.miniCssF`` CSS chunks so CSS hashes
+    are never misreported as JS chunk URLs.
+    """
+    chunks: list[dict[str, Any]] = []
     seen: set[str] = set()
     raw = source or ""
 
-    # Determine base directory for relative chunk hashes
+    # Determine publicPath (e.g. `c.p = "https://static.kwcdn.com/m-assets/"`) or fallback base_dir
     base_dir = ""
     if base_url.startswith(("http://", "https://")):
         parts = urlsplit(base_url)
         dir_path = parts.path.rsplit("/", 1)[0] + "/" if "/" in parts.path else "/"
         base_dir = f"{parts.scheme}://{parts.netloc}{dir_path}"
 
-    def _add(path: str, kind: str, *, chunk_id: str = "") -> None:
+    public_path = ""
+    pm = _WEBPACK_PUBLIC_PATH_RE.search(raw[:100_000])
+    if pm:
+        pp = pm.group(1).strip()
+        if pp.startswith(("http://", "https://")):
+            public_path = pp if pp.endswith("/") else pp + "/"
+        elif pp.startswith("/") and base_url.startswith(("http://", "https://")):
+            parts = urlsplit(base_url)
+            public_path = f"{parts.scheme}://{parts.netloc}{pp}"
+            if not public_path.endswith("/"):
+                public_path += "/"
+        else:
+            public_path = pp
+
+    resolve_base = public_path or base_dir or base_url
+
+    def _add(
+        path: str,
+        kind: str,
+        *,
+        chunk_id: str = "",
+        resolved: bool | None = None,
+        resolved_via: str = "",
+    ) -> None:
         clean = path.strip()
-        key = clean or chunk_id
-        if not key or key in seen or len(chunks) >= limit:
+        key = f"{kind}:{clean or chunk_id}"
+        if not (clean or chunk_id) or key in seen or len(chunks) >= limit:
             return
         seen.add(key)
-        resolved = urljoin(base_dir or base_url, clean) if (clean and base_url.startswith(("http://", "https://"))) else clean
-        entry = {"path": clean, "url": resolved, "kind": kind}
+        if clean.startswith("chunk:"):
+            full_url = clean
+        elif clean and resolve_base.startswith(("http://", "https://")):
+            full_url = urljoin(resolve_base, clean)
+        else:
+            full_url = clean
+        entry: dict[str, Any] = {"path": clean, "url": full_url, "kind": kind}
         if chunk_id:
             entry["chunk_id"] = chunk_id
+        if resolved is not None:
+            entry["resolved"] = resolved
+        if resolved_via:
+            entry["resolved_via"] = resolved_via
         chunks.append(entry)
 
     for m in _DYNAMIC_IMPORT_RE.finditer(raw):
@@ -267,29 +363,46 @@ def discover_lazy_chunks(source: str, base_url: str = "", *, limit: int = 200) -
     for m in _CHUNK_URL_RE.finditer(raw):
         _add(m.group(1), "chunk_manifest")
 
-    # Extract chunk-id -> hash map (e.g. {5283: "a1b2c3d4"}) and resolve via base_dir
-    hash_map: dict[str, str] = {}
+    # Parse JS chunk URLs strictly inside `.u = function(e){ ... }` (never bleeding into miniCssF!)
+    js_chunk_ids: set[str] = set()
     u_match = _WEBPACK_U_TEMPLATE_RE.search(raw)
+    if u_match:
+        u_body = _extract_func_body(raw, u_match)
+        # 1. Explicit ternary mappings: `136 === e ? "assets/modernjs/136_1b9bf17d1f41882520ae.js"`
+        for tm in _U_TERNARY_JS_RE.finditer(u_body):
+            cid = tm.group(1) or tm.group(2) or ""
+            rel_js = tm.group(3)
+            if cid and rel_js:
+                js_chunk_ids.add(cid)
+                _add(rel_js, "u_template_js", chunk_id=cid, resolved=True, resolved_via="u_template")
+        # 2. Hash map strictly inside `.u =`: `{101: "a1b2c3d4"}`
+        for hm in _WEBPACK_CHUNK_MAP_RE.finditer(u_body):
+            cid, chash = hm.group(1), hm.group(2)
+            if cid not in js_chunk_ids:
+                js_chunk_ids.add(cid)
+                _add(f"{cid}.{chash}.js", "chunk_hash_map", chunk_id=cid, resolved=True, resolved_via="u_hash_map")
+
+    # Parse CSS chunks separately from `.miniCssF =` (never mixed with JS cross-bundle resolution!)
+    css_match = _WEBPACK_MINICSS_RE.search(raw)
+    if css_match:
+        css_body = _extract_func_body(raw, css_match)
+        for cm in _WEBPACK_CHUNK_MAP_RE.finditer(css_body):
+            cid, chash = cm.group(1), cm.group(2)
+            _add(f"{cid}.{chash}.css", "css_chunk", chunk_id=cid)
+
+    # Surface explicit `n.e(5283)` / `__webpack_require__.e(5283)` lazy chunk references
     has_bundler_rt = bool(
-        _WEBPACK_RE.search(raw[:80_000])
+        u_match
+        or _WEBPACK_RE.search(raw[:80_000])
         or _LOADABLE_RE.search(raw[:80_000])
-        or u_match
         or _CHUNK_ENSURE_RE.search(raw)
     )
     if has_bundler_rt:
-        # Prefer scanning near the runtime `.u =` chunk-URL template when present to avoid config false positives
-        map_region = raw[max(0, u_match.start() - 2000) : u_match.end() + 24000] if u_match else raw
-        for m in _WEBPACK_CHUNK_MAP_RE.finditer(map_region):
-            cid, chash = m.group(1), m.group(2)
-            hash_map[cid] = chash
-            _add(f"{cid}.{chash}.js", "chunk_hash_map", chunk_id=cid)
-
-        # Also surface explicit n.e(5283) / __webpack_require__.e(5283) lazy chunk references
         for m in _CHUNK_ENSURE_RE.finditer(raw):
             cid = m.group(1)
-            if cid in hash_map:
+            if cid in js_chunk_ids:
                 continue
-            _add(f"chunk:{cid}", "lazy_chunk_id", chunk_id=cid)
+            _add(f"chunk:{cid}", "lazy_chunk_id", chunk_id=cid, resolved=False)
 
     return chunks
 

@@ -218,6 +218,7 @@ def test_swjr_inline_base64_sourcemap_and_mcp_server_registration(tmp_path: Path
         "swjr_module",
         "swjr_references",
         "swjr_chunks",
+        "swjr_load_chunks",
         "swjr_scan",
         "swjr_diff",
         "swjr_sourcemap_tree",
@@ -581,3 +582,89 @@ def test_v21_retest_fixes_and_swjr_scan(tmp_path: Path) -> None:
     assert any(h.get("has_origin_check") is False for h in scan["postmessage_handlers"])
     assert any(k["key"] == "auth_token" for k in scan["storage_keys"])
     assert any(w["url"] == "wss://ws.example.com/live" for w in scan["websockets"])
+
+
+def test_v22_u_template_minicssf_diff_exports_and_scan_totals(tmp_path: Path) -> None:
+    """Regression suite for SWJR v2.2.0: .u= ternary vs miniCssF, swjr_diff exports, swjr_scan totals & INVALID_CHECK."""
+    from swjr.engine import SWJRError
+    import pytest
+
+    eng = SWJREngine(db_path=tmp_path / "v22.db")
+
+    # P0: Runtime with c.p publicPath + c.u= ternary JS map + c.miniCssF CSS hash map side by side
+    temu_runtime = (
+        'c.p = "https://static.kwcdn.com/m-assets/";\n'
+        'c.u = function(e) {\n'
+        '  return 136 === e ? "assets/modernjs/136_1b9bf17d1f41882520ae.js"\n'
+        '       : 5283 === e ? "assets/modernjs/5283_008eceffe45e75229825.js"\n'
+        '       : e + ".js";\n'
+        '};\n'
+        'c.miniCssF = function(e) {\n'
+        '  return "assets/css/" + ({104:"ed13bbd8f6cead01cd72", 5283:"54a992463d955611459d"})[e] + ".css";\n'
+        '};\n'
+    )
+    temu_index = (
+        '(self.__LOADABLE_LOADED_CHUNKS__=self.__LOADABLE_LOADED_CHUNKS__||[]).push([[6259],{\n'
+        '  100: function(e, t, n) { return [n.e(136), n.e(5283), n.e(104)]; }\n'
+        '}]);\n'
+    )
+    rt = asyncio.run(eng.load("https://static.kwcdn.com/m-assets/assets/modernjs/runtime.js", inline_code=temu_runtime))
+    idx = asyncio.run(eng.load("https://static.kwcdn.com/m-assets/assets/modernjs/index.js", inline_code=temu_index))
+
+    rt_ch = eng.chunks(rt["bundle_id"])
+    assert rt_ch["css_chunks_count"] == 2
+    assert {c["chunk_id"] for c in rt_ch["chunks"]} == {"136", "5283"}  # 104 is CSS-only, NOT in JS chunks!
+
+    idx_ch = eng.chunks(idx["bundle_id"])
+    assert idx_ch["resolved_from_other_bundles"] == 2
+    by_id = {c["chunk_id"]: c for c in idx_ch["chunks"]}
+    assert by_id["136"]["url"] == "https://static.kwcdn.com/m-assets/assets/modernjs/136_1b9bf17d1f41882520ae.js"
+    assert by_id["136"]["resolved_via"] == "u_template"
+    assert by_id["5283"]["url"] == "https://static.kwcdn.com/m-assets/assets/modernjs/5283_008eceffe45e75229825.js"
+    # 104 only exists in miniCssF -> MUST remain unresolved (NOT resolved to CSS hash 104.ed13bbd8...js!)
+    assert by_id["104"]["url"] == "chunk:104"
+
+    # P1: swjr_diff flattens module_exports properly
+    b1 = asyncio.run(
+        eng.load(
+            "inline://diff_a.js",
+            inline_code='(self.__LOADABLE_LOADED_CHUNKS__=[]).push([[1],{\n  10: function(e,t,n){ n.d(t,{ oldFn: ()=>a }); }\n}]);',
+        )
+    )
+    b2 = asyncio.run(
+        eng.load(
+            "inline://diff_b.js",
+            inline_code='(self.__LOADABLE_LOADED_CHUNKS__=[]).push([[1],{\n  10: function(e,t,n){ n.d(t,{ oldFn: ()=>a, newFn: ()=>b }); }\n}]);',
+        )
+    )
+    d = eng.diff(b1["bundle_id"], b2["bundle_id"])
+    assert d["exports_added_total"] == 1
+    assert "10:newFn" in d["exports_added"]
+
+    # P1/P2: swjr_scan truthful *_total/*_truncated + detail="summary" vs "full" + INVALID_CHECK
+    many_eps = "\n".join(f'const ep{i} = "/api/v1/resource_{i}";' for i in range(30))
+    me = asyncio.run(eng.load("inline://many_eps.js", inline_code=many_eps))
+    scan_sum = eng.scan(me["bundle_id"], detail="summary")
+    assert scan_sum["endpoints_total"] == 30
+    assert scan_sum["endpoints_count"] == 15
+    assert scan_sum["endpoints_truncated"] is True
+
+    scan_full = eng.scan(me["bundle_id"], detail="full", limit_per_check=50)
+    assert scan_full["endpoints_total"] == 30
+    assert scan_full["endpoints_count"] == 30
+    assert scan_full["endpoints_truncated"] is False
+
+    with pytest.raises(SWJRError) as exc_info:
+        eng.scan(me["bundle_id"], checks=["bogus_check"])
+    assert exc_info.value.error_code == "INVALID_CHECK"
+
+    # P2: swjr_modules default search_in="all" finds module by code string without extra flags
+    mod_code = (
+        '(self.__LOADABLE_LOADED_CHUNKS__=[]).push([[1],{\n'
+        '  87203: function(e,t,n){ function authSkipPost(){ return fetch("/api/skip"); } }\n'
+        '}]);\n'
+    )
+    mc = asyncio.run(eng.load("inline://mod_code_default.js", inline_code=mod_code))
+    res_mod = eng.modules(mc["bundle_id"], query="authSkipPost")
+    assert res_mod["filtered_total"] == 1
+    assert res_mod["modules"][0]["module_id"] == "87203"

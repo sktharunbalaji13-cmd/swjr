@@ -625,7 +625,7 @@ class SWJREngine:
         exports_slice = exports_all[:exp_cap]
         gql_slice = gql_all[:small_cap]
         flags_slice = flags_all[:small_cap]
-        dom_slice = dom_all[:small_cap]
+        dom_slice = dom_all[:small_cap] if is_full else []
 
         return {
             "ok": True,
@@ -948,7 +948,7 @@ class SWJREngine:
         bundle_id: str,
         *,
         query: str = "",
-        search_in: str = "meta",
+        search_in: str = "all",
         offset: int = 0,
         limit: int = 40,
     ) -> dict[str, Any]:
@@ -1046,15 +1046,17 @@ class SWJREngine:
 
     def chunks(self, bundle_id: str) -> dict[str, Any]:
         row = self._require_bundle(bundle_id)
-        ch = json.loads(row["chunks_json"] or "[]")
+        raw_ch = json.loads(row["chunks_json"] or "[]")
+        js_ch = [c for c in raw_ch if c.get("kind") != "css_chunk"]
+        css_ch = [c for c in raw_ch if c.get("kind") == "css_chunk"]
 
-        # Cross-bundle chunk-ID resolution: resolve `chunk:<id>` using cached runtime hash maps
+        # Cross-bundle JS chunk-ID resolution: ONLY resolve against real JS chunks (.u= / JS hash map, NEVER CSS!)
         unresolved_ids = {
             str(c.get("chunk_id"))
-            for c in ch
+            for c in js_ch
             if c.get("chunk_id") and str(c.get("url") or "").startswith("chunk:")
         }
-        resolved_map: dict[str, tuple[str, str]] = {}
+        resolved_map: dict[str, tuple[str, str, str]] = {}
         if unresolved_ids:
             for meta in self.store.list_bundles():
                 other_id = str(meta["bundle_id"])
@@ -1064,18 +1066,23 @@ class SWJREngine:
                 if not other_row:
                     continue
                 for oc in json.loads(other_row["chunks_json"] or "[]"):
+                    if oc.get("kind") == "css_chunk":
+                        continue
                     ocid = str(oc.get("chunk_id") or "")
                     ourl = str(oc.get("url") or "")
-                    if ocid in unresolved_ids and ourl and not ourl.startswith("chunk:"):
-                        resolved_map.setdefault(ocid, (ourl, other_id))
+                    via = str(oc.get("resolved_via") or oc.get("kind") or "runtime")
+                    if ocid in unresolved_ids and ourl and not ourl.startswith("chunk:") and ourl.lower().split("?", 1)[0].endswith((".js", ".mjs")):
+                        # Prefer u_template over hash_map if both exist
+                        if ocid not in resolved_map or via == "u_template":
+                            resolved_map[ocid] = (ourl, other_id, via)
 
         enriched: list[dict[str, Any]] = []
         resolved_count = 0
-        for c in ch:
+        for c in js_ch:
             item = dict(c)
             cid = str(item.get("chunk_id") or "")
             if cid in resolved_map and str(item.get("url") or "").startswith("chunk:"):
-                item["url"], item["resolved_from"] = resolved_map[cid]
+                item["url"], item["resolved_from"], item["resolved_via"] = resolved_map[cid]
                 item["resolved"] = True
                 resolved_count += 1
             enriched.append(item)
@@ -1086,17 +1093,62 @@ class SWJREngine:
             "bundle_id": bundle_id,
             "bundler": row["bundler"],
             "chunk_count": len(enriched),
+            "loadable_count": len(loadable),
             "resolved_from_other_bundles": resolved_count,
+            "css_chunks_count": len(css_ch),
             "chunks": enriched,
+            "css_chunks": css_ch[:50],
             "next_hint": (
-                f"Call swjr_load(source='{loadable[0]['url']}') or swjr_load_many(...) to index lazy chunks."
+                f"Call swjr_load_chunks(bundle_id='{bundle_id}') to batch-load {len(loadable)} resolved JS chunks, or swjr_load(source='{loadable[0]['url']}')."
                 if loadable
                 else (
-                    "Lazy chunk IDs discovered (no full URL template resolved); load the webpack runtime bundle to resolve them automatically."
+                    "Lazy chunk IDs discovered (no full URL template resolved yet); load the webpack runtime bundle to resolve them automatically."
                     if enriched
-                    else "No lazy chunk references found in this bundle."
+                    else "No lazy JS chunk references found in this bundle."
                 )
             ),
+        }
+
+    async def load_chunks(
+        self,
+        bundle_id: str,
+        *,
+        limit: int = 15,
+        concurrency: int = 4,
+        fetch_sourcemap: bool = True,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Resolve and batch-load lazy JS chunks referenced by ``bundle_id``."""
+        ch_info = self.chunks(bundle_id)
+        urls = [
+            str(c["url"])
+            for c in ch_info["chunks"]
+            if c.get("url") and str(c["url"]).startswith(("http://", "https://"))
+        ]
+        cap = max(1, min(25, int(limit)))
+        if not urls:
+            return {
+                "ok": True,
+                "bundle_id": bundle_id,
+                "loadable_total": 0,
+                "processed": 0,
+                "succeeded_count": 0,
+                "failed_count": 0,
+                "results": [],
+                "hint": ch_info.get("next_hint"),
+            }
+        batch = await self.load_many(
+            urls[:cap],
+            fetch_sourcemap=fetch_sourcemap,
+            headers=headers,
+            concurrency=concurrency,
+        )
+        return {
+            "ok": True,
+            "bundle_id": bundle_id,
+            "loadable_total": len(urls),
+            "truncated": len(urls) > cap,
+            **{k: v for k, v in batch.items() if k != "ok"},
         }
 
     def scan(
@@ -1105,20 +1157,29 @@ class SWJREngine:
         *,
         checks: list[str] | None = None,
         limit_per_check: int = 40,
+        detail: str = "summary",
     ) -> dict[str, Any]:
         """One-call ranked security digest: secrets, endpoints+methods+owning module, DOM sinks/sources, postMessage, GraphQL, WebSockets, storage, hosts, and sourcemap."""
         row = self._require_bundle(bundle_id)
         lines = tuple(str(row["beautified_text"]).splitlines())
         mods = json.loads(row["modules_json"] or "[]")
         sm_paths = self.store.list_sourcemap_paths(bundle_id)
-        digest = scan_bundle_security(
-            lines,
-            modules=mods,
-            sourcemap_url=str(row["sourcemap_url"] or ""),
-            sourcemap_files_count=len(sm_paths),
-            checks=checks,
-            limit_per_check=limit_per_check,
-        )
+        try:
+            digest = scan_bundle_security(
+                lines,
+                modules=mods,
+                sourcemap_url=str(row["sourcemap_url"] or ""),
+                sourcemap_files_count=len(sm_paths),
+                checks=checks,
+                limit_per_check=limit_per_check,
+                detail=detail,
+            )
+        except ValueError as exc:
+            raise SWJRError(
+                "INVALID_CHECK",
+                str(exc),
+                hint="Pass checks from: endpoints, secrets, dom, graphql, websockets, storage, hosts, sourcemap (or omit checks to run all).",
+            ) from exc
         return {
             "ok": True,
             "bundle_id": bundle_id,
@@ -1133,15 +1194,27 @@ class SWJREngine:
         row_b = self._require_bundle(bundle_id_b)
         out_a = json.loads(row_a["outline_json"] or "{}")
         out_b = json.loads(row_b["outline_json"] or "{}")
-        ch_a = {c.get("url") or c.get("chunk_id") for c in json.loads(row_a["chunks_json"] or "[]")}
-        ch_b = {c.get("url") or c.get("chunk_id") for c in json.loads(row_b["chunks_json"] or "[]")}
+        ch_a = {c.get("url") or c.get("chunk_id") for c in json.loads(row_a["chunks_json"] or "[]") if c.get("kind") != "css_chunk"}
+        ch_b = {c.get("url") or c.get("chunk_id") for c in json.loads(row_b["chunks_json"] or "[]") if c.get("kind") != "css_chunk"}
 
         routes_a = {r["route"] for r in (out_a.get("api_routes") or []) if isinstance(r, dict) and r.get("route")}
         routes_b = {r["route"] for r in (out_b.get("api_routes") or []) if isinstance(r, dict) and r.get("route")}
         syms_a = {s["name"] for s in (out_a.get("symbols") or []) if isinstance(s, dict) and s.get("name")}
         syms_b = {s["name"] for s in (out_b.get("symbols") or []) if isinstance(s, dict) and s.get("name")}
-        exp_a = {e["export"] for e in (out_a.get("module_exports") or []) if isinstance(e, dict) and e.get("export")}
-        exp_b = {e["export"] for e in (out_b.get("module_exports") or []) if isinstance(e, dict) and e.get("export")}
+        exp_a = {
+            f"{m.get('module_id')}:{ex}"
+            for m in (out_a.get("module_exports") or [])
+            if isinstance(m, dict)
+            for ex in (m.get("exports") or [])
+            if ex
+        }
+        exp_b = {
+            f"{m.get('module_id')}:{ex}"
+            for m in (out_b.get("module_exports") or [])
+            if isinstance(m, dict)
+            for ex in (m.get("exports") or [])
+            if ex
+        }
 
         return {
             "ok": True,
@@ -1151,6 +1224,8 @@ class SWJREngine:
             "beautified_lines_delta": int(row_b["beautified_lines"]) - int(row_a["beautified_lines"]),
             "routes_added": sorted(routes_b - routes_a)[:100],
             "routes_removed": sorted(routes_a - routes_b)[:100],
+            "exports_added_total": len(exp_b - exp_a),
+            "exports_removed_total": len(exp_a - exp_b),
             "exports_added": sorted(exp_b - exp_a)[:100],
             "exports_removed": sorted(exp_a - exp_b)[:100],
             "symbols_added": sorted(syms_b - syms_a)[:100],

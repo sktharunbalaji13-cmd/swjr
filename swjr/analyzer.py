@@ -324,6 +324,11 @@ def _find_owning_module(line_no: int, starts: list[int], ordered: list[dict[str,
     return None
 
 
+VALID_SCAN_CHECKS = frozenset(
+    {"endpoints", "secrets", "dom", "graphql", "websockets", "storage", "hosts", "sourcemap"}
+)
+
+
 def scan_bundle_security(
     lines: tuple[str, ...],
     *,
@@ -332,11 +337,27 @@ def scan_bundle_security(
     sourcemap_files_count: int = 0,
     checks: list[str] | None = None,
     limit_per_check: int = 40,
+    detail: str = "summary",
 ) -> dict[str, Any]:
-    """One-call ranked bug-bounty security digest with owning-module attribution."""
-    all_checks = {"endpoints", "secrets", "dom", "graphql", "websockets", "storage", "hosts", "sourcemap"}
-    active = {c.strip().lower() for c in checks if c.strip()} & all_checks if checks else all_checks
-    cap = max(5, min(200, int(limit_per_check)))
+    """One-call ranked bug-bounty security digest with truthful *_total/*_truncated and owning-module attribution."""
+    if checks is not None:
+        requested = [str(c).strip().lower() for c in checks if str(c).strip()]
+        invalid = [c for c in requested if c not in VALID_SCAN_CHECKS]
+        if invalid:
+            raise ValueError(
+                f"Invalid scan check(s): {invalid}. Valid checks: {sorted(VALID_SCAN_CHECKS)}"
+            )
+        active = set(requested)
+    else:
+        active = set(VALID_SCAN_CHECKS)
+
+    is_full = (detail or "summary").strip().lower() == "full"
+    cap = max(5, min(500, int(limit_per_check)))
+    ep_cap = cap if is_full else min(15, cap)
+    sec_cap = cap if is_full else min(25, cap)
+    dom_cap = cap if is_full else min(15, cap)
+    other_cap = cap if is_full else min(15, cap)
+
     starts, ordered_mods = _build_module_lookup(modules or [])
 
     endpoints: list[dict[str, Any]] = []
@@ -358,27 +379,26 @@ def scan_bundle_security(
     for idx_0, ln in enumerate(lines):
         line_no = idx_0 + 1
 
-        if "endpoints" in active and len(endpoints) < cap:
+        if "endpoints" in active:
             for rm in _API_ROUTE_RE.finditer(ln):
                 route = rm.group(1)
                 if route in seen_ep or _STATIC_FILE_EXT_RE.search(route):
                     continue
                 seen_ep.add(route)
-                mm = _HTTP_METHOD_RE.search(ln)
-                method = (mm.group(1) or mm.group(2)).upper() if mm else None
-                rec: dict[str, Any] = {"route": route, "line": line_no}
-                if method:
-                    rec["method"] = method
-                owner = _find_owning_module(line_no, starts, ordered_mods)
-                if owner:
-                    rec["module_id"] = owner["module_id"]
-                    if owner["exports"]:
-                        rec["module_exports"] = owner["exports"]
-                endpoints.append(rec)
-                if len(endpoints) >= cap:
-                    break
+                if len(endpoints) < ep_cap:
+                    mm = _HTTP_METHOD_RE.search(ln)
+                    method = (mm.group(1) or mm.group(2)).upper() if mm else None
+                    rec: dict[str, Any] = {"route": route, "line": line_no}
+                    if method:
+                        rec["method"] = method
+                    owner = _find_owning_module(line_no, starts, ordered_mods)
+                    if owner:
+                        rec["module_id"] = owner["module_id"]
+                        if owner["exports"]:
+                            rec["module_exports"] = owner["exports"]
+                    endpoints.append(rec)
 
-        if "secrets" in active and len(secrets) < cap:
+        if "secrets" in active:
             for kind, pat in _SECRET_PATTERNS:
                 for sm in pat.finditer(ln):
                     val = sm.group(0) if kind == "firebase_config" else sm.group(1)
@@ -386,13 +406,12 @@ def scan_bundle_security(
                     if key in seen_sec:
                         continue
                     seen_sec.add(key)
-                    srec: dict[str, Any] = {"type": kind, "value": val[:120], "line": line_no}
-                    owner = _find_owning_module(line_no, starts, ordered_mods)
-                    if owner:
-                        srec["module_id"] = owner["module_id"]
-                    secrets.append(srec)
-                    if len(secrets) >= cap:
-                        break
+                    if len(secrets) < sec_cap:
+                        srec: dict[str, Any] = {"type": kind, "value": val[:120], "line": line_no}
+                        owner = _find_owning_module(line_no, starts, ordered_mods)
+                        if owner:
+                            srec["module_id"] = owner["module_id"]
+                        secrets.append(srec)
 
         if "dom" in active:
             dom_rec = _classify_dom_line(lines, idx_0)
@@ -400,66 +419,88 @@ def scan_bundle_security(
                 owner = _find_owning_module(line_no, starts, ordered_mods)
                 if owner:
                     dom_rec["module_id"] = owner["module_id"]
-                if dom_rec["kind"] == "sink" and len(dom_sinks) < cap:
+                if dom_rec["kind"] == "sink":
                     dom_sinks.append(dom_rec)
-                elif dom_rec["kind"] == "source" and len(dom_sources) < cap:
+                elif dom_rec["kind"] == "source":
                     dom_sources.append(dom_rec)
-                elif dom_rec["kind"] == "handler" and len(postmessage_handlers) < cap:
+                elif dom_rec["kind"] == "handler":
                     postmessage_handlers.append(dom_rec)
 
-        if "graphql" in active and len(graphql_ops) < cap:
+        if "graphql" in active:
             for gm in _GRAPHQL_OP_RE.finditer(ln):
                 op = f"{gm.group(1)} {gm.group(2)}"
                 if op not in seen_gql:
                     seen_gql.add(op)
-                    graphql_ops.append({"operation": op, "line": line_no})
+                    if len(graphql_ops) < other_cap:
+                        graphql_ops.append({"operation": op, "line": line_no})
 
-        if "websockets" in active and len(websockets) < cap:
+        if "websockets" in active:
             for wm in _WS_URL_RE.finditer(ln):
                 u = wm.group(1)
                 if u not in seen_ws:
                     seen_ws.add(u)
-                    websockets.append({"url": u, "line": line_no})
+                    if len(websockets) < other_cap:
+                        websockets.append({"url": u, "line": line_no})
 
-        if "storage" in active and len(storage_keys) < cap:
+        if "storage" in active:
             for stm in _STORAGE_KEY_RE.finditer(ln):
                 k = stm.group(1)
                 if k not in seen_storage:
                     seen_storage.add(k)
-                    storage_keys.append({"key": k, "line": line_no})
+                    if len(storage_keys) < other_cap:
+                        storage_keys.append({"key": k, "line": line_no})
 
-        if "hosts" in active and len(hosts) < cap:
+        if "hosts" in active:
             for hm in _HOST_URL_RE.finditer(ln):
                 host = hm.group(2).lower()
                 if host not in seen_hosts and host not in _COMMON_PUBLIC_HOSTS:
                     seen_hosts.add(host)
-                    hosts.append({"host": host, "sample_url": hm.group(1)[:120], "line": line_no})
+                    if len(hosts) < other_cap:
+                        hosts.append({"host": host, "sample_url": hm.group(1)[:120], "line": line_no})
 
-    digest: dict[str, Any] = {"checks_run": sorted(active)}
+    digest: dict[str, Any] = {"detail": "full" if is_full else "summary", "checks_run": sorted(active)}
     if "secrets" in active:
+        digest["secrets_total"] = len(seen_sec)
         digest["secrets_count"] = len(secrets)
+        digest["secrets_truncated"] = len(seen_sec) > len(secrets)
         digest["secrets"] = secrets
     if "endpoints" in active:
+        digest["endpoints_total"] = len(seen_ep)
         digest["endpoints_count"] = len(endpoints)
+        digest["endpoints_truncated"] = len(seen_ep) > len(endpoints)
         digest["endpoints"] = endpoints
     if "dom" in active:
-        digest["dom_sinks_count"] = len(dom_sinks)
-        digest["dom_sinks"] = dom_sinks
-        digest["dom_sources_count"] = len(dom_sources)
-        digest["dom_sources"] = dom_sources
-        digest["postmessage_handlers_count"] = len(postmessage_handlers)
-        digest["postmessage_handlers"] = postmessage_handlers
+        digest["dom_sinks_total"] = len(dom_sinks)
+        digest["dom_sinks_count"] = min(len(dom_sinks), dom_cap)
+        digest["dom_sinks_truncated"] = len(dom_sinks) > dom_cap
+        digest["dom_sinks"] = dom_sinks[:dom_cap]
+        digest["dom_sources_total"] = len(dom_sources)
+        digest["dom_sources_count"] = min(len(dom_sources), dom_cap)
+        digest["dom_sources_truncated"] = len(dom_sources) > dom_cap
+        digest["dom_sources"] = dom_sources[:dom_cap]
+        digest["postmessage_handlers_total"] = len(postmessage_handlers)
+        digest["postmessage_handlers_count"] = min(len(postmessage_handlers), dom_cap)
+        digest["postmessage_handlers_truncated"] = len(postmessage_handlers) > dom_cap
+        digest["postmessage_handlers"] = postmessage_handlers[:dom_cap]
     if "graphql" in active:
+        digest["graphql_ops_total"] = len(seen_gql)
         digest["graphql_ops_count"] = len(graphql_ops)
+        digest["graphql_ops_truncated"] = len(seen_gql) > len(graphql_ops)
         digest["graphql_ops"] = graphql_ops
     if "websockets" in active:
+        digest["websockets_total"] = len(seen_ws)
         digest["websockets_count"] = len(websockets)
+        digest["websockets_truncated"] = len(seen_ws) > len(websockets)
         digest["websockets"] = websockets
     if "storage" in active:
+        digest["storage_keys_total"] = len(seen_storage)
         digest["storage_keys_count"] = len(storage_keys)
+        digest["storage_keys_truncated"] = len(seen_storage) > len(storage_keys)
         digest["storage_keys"] = storage_keys
     if "hosts" in active:
+        digest["hosts_total"] = len(seen_hosts)
         digest["hosts_count"] = len(hosts)
+        digest["hosts_truncated"] = len(seen_hosts) > len(hosts)
         digest["hosts"] = hosts
     if "sourcemap" in active:
         digest["sourcemap_present"] = bool(sourcemap_url or sourcemap_files_count > 0)

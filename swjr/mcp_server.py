@@ -210,12 +210,12 @@ def build_swjr_mcp(db_path: str | Path | None = None) -> Any:
 
     @mcp.tool(
         name="swjr_modules",
-        description="List indexed Webpack/bundler modules (id, line span, real multi-line n.d() exports, real imports) with optional query filter (search_in='meta'|'code'|'all') and pagination.",
+        description="List indexed Webpack/bundler modules (id, line span, real multi-line n.d() exports, real imports) with optional query filter (search_in='all'|'meta'|'code', default 'all') and pagination.",
     )
     async def swjr_modules(
         bundle_id: str,
         query: str = "",
-        search_in: str = "meta",
+        search_in: str = "all",
         offset: int = 0,
         limit: int = 40,
     ) -> dict[str, Any]:
@@ -243,19 +243,47 @@ def build_swjr_mcp(db_path: str | Path | None = None) -> Any:
         return await _safe_call(engine.chunks, bundle_id)
 
     @mcp.tool(
+        name="swjr_load_chunks",
+        description="Resolve lazy JS chunks for bundle_id (including cross-bundle .u= runtime resolution) and batch-load them in parallel.",
+    )
+    async def swjr_load_chunks(
+        bundle_id: str,
+        limit: int = 15,
+        concurrency: int = 4,
+        fetch_sourcemap: bool = True,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        return await _safe_call(
+            engine.load_chunks,
+            bundle_id,
+            limit=limit,
+            concurrency=concurrency,
+            fetch_sourcemap=fetch_sourcemap,
+            headers=headers,
+        )
+
+    @mcp.tool(
         name="swjr_scan",
         description=(
-            "One-call ranked bug-bounty security digest for a loaded bundle: secrets (Firebase/AWS/Stripe/JWT/PEM), "
-            "API endpoints with inferred HTTP methods + owning module_id/exports, classified DOM sinks vs sources, "
-            "postMessage wildcard/origin-check flags, GraphQL ops, WebSockets, storage keys, external hosts, and sourcemap presence."
+            "One-call ranked bug-bounty security digest for a loaded bundle with truthful *_total/*_truncated flags: "
+            "secrets (Firebase/AWS/Stripe/JWT/PEM), API endpoints with inferred HTTP methods (when inferable) + owning "
+            "module_id/exports, classified DOM sinks vs sources, postMessage wildcard/origin-check flags, GraphQL ops, "
+            "WebSockets, storage keys, external hosts, and sourcemap presence. Use detail='summary' (default) or 'full'."
         ),
     )
     async def swjr_scan(
         bundle_id: str,
         checks: list[str] | None = None,
         limit_per_check: int = 40,
+        detail: str = "summary",
     ) -> dict[str, Any]:
-        return await _safe_call(engine.scan, bundle_id, checks=checks, limit_per_check=limit_per_check)
+        return await _safe_call(
+            engine.scan,
+            bundle_id,
+            checks=checks,
+            limit_per_check=limit_per_check,
+            detail=detail,
+        )
 
     @mcp.tool(
         name="swjr_diff",
