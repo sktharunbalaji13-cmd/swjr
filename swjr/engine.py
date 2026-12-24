@@ -433,6 +433,8 @@ class SWJREngine:
                     "modules_truncated": bool(out.get("modules_truncated", False)),
                     "lazy_chunks_found": len(chunks),
                     "sourcemap_files": len(sm_paths),
+                    "sourcemap_auto_probed": bool(out.get("sourcemap_auto_probed", False)),
+                    "libraries_detected": [lib["name"] for lib in (out.get("libraries") or []) if isinstance(lib, dict) and lib.get("name")],
                     "obfuscated": bool(obf.get("obfuscated", False)),
                     "next_hint": self._build_next_hint(str(cached["bundle_id"]), len(sm_paths), len(chunks), len(modules)),
                 }
@@ -516,6 +518,7 @@ class SWJREngine:
             obfuscation=obf,
             libraries=libraries,
         )
+        outline["sourcemap_auto_probed"] = sm_auto_probed
         self.store.save_bundle(
             bundle_id=bundle_id,
             sha256=sha,
@@ -1046,12 +1049,13 @@ class SWJREngine:
         query: str = "",
         search_in: str = "all",
         include_vendor: bool = False,
+        only_vendor: bool = False,
         offset: int = 0,
         limit: int = 40,
     ) -> dict[str, Any]:
-        """List indexed Webpack/bundler modules sorted app-first (vendor modules hidden by default unless ``include_vendor=True``).
+        """List indexed Webpack/bundler modules sorted app-first (vendor modules hidden by default unless ``include_vendor=True`` or ``only_vendor=True``).
 
-        Set ``search_in='all'`` (default), ``'meta'``, or ``'code'`` to find which module contains a given endpoint/symbol string.
+        Set ``search_in='all'`` (default), ``'meta'`` (includes ``module_id``, ``exports``, ``imports``, ``vendor_lib``), or ``'code'``.
         """
         row = self._require_bundle(bundle_id)
         all_mods = json.loads(row["modules_json"] or "[]")
@@ -1059,12 +1063,12 @@ class SWJREngine:
         vendor_count = sum(1 for m in all_mods if m.get("is_vendor"))
         app_count = len(all_mods) - vendor_count
 
-        # App-first ordering; hide fingerprinted vendor modules by default unless requested or searching explicitly
-        mods = (
-            sorted(all_mods, key=lambda m: (1 if m.get("is_vendor") else 0, int(m.get("start_line") or 0)))
-            if include_vendor
-            else [m for m in all_mods if not m.get("is_vendor")]
-        )
+        if only_vendor:
+            mods = [m for m in all_mods if m.get("is_vendor")]
+        elif include_vendor:
+            mods = sorted(all_mods, key=lambda m: (1 if m.get("is_vendor") else 0, int(m.get("start_line") or 0)))
+        else:
+            mods = [m for m in all_mods if not m.get("is_vendor")]
         q = (query or "").strip().lower()
         mode = (search_in or "all").strip().lower()
         if q:
@@ -1075,6 +1079,7 @@ class SWJREngine:
             for m in mods:
                 meta_hit = (
                     q in str(m.get("module_id", "")).lower()
+                    or q in str(m.get("vendor_lib") or "").lower()
                     or any(q in str(e).lower() for e in (m.get("exports") or []))
                     or any(q in str(i).lower() for i in (m.get("imports") or []))
                 )
@@ -1095,7 +1100,8 @@ class SWJREngine:
             "ok": True,
             "bundle_id": bundle_id,
             "search_in": mode,
-            "include_vendor": include_vendor,
+            "include_vendor": include_vendor or only_vendor,
+            "only_vendor": only_vendor,
             "modules_indexed": len(all_mods),
             "modules_total": int(out.get("modules_total") or len(all_mods)),
             "app_modules_count": app_count,
@@ -1129,9 +1135,16 @@ class SWJREngine:
                 hint=hint,
             )
         lines = tuple(str(row["beautified_text"]).splitlines())
+        out = json.loads(row["outline_json"] or "{}")
         start = int(hit["start_line"])
-        end = min(int(hit["end_line"]), start + max(10, min(250, int(max_lines))) - 1)
+        mod_end = int(hit["end_line"])
+        end = min(mod_end, start + max(10, min(250, int(max_lines))) - 1)
         code = "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(start, min(end, len(lines)) + 1))
+        mod_routes = [
+            r["route"]
+            for r in (out.get("api_routes") or [])
+            if isinstance(r, dict) and start <= int(r.get("line") or 0) <= mod_end
+        ][:20]
         return {
             "ok": True,
             "bundle_id": bundle_id,
@@ -1139,6 +1152,7 @@ class SWJREngine:
             "start_line": start,
             "end_line": end,
             "total_module_lines": int(hit.get("line_count") or (end - start + 1)),
+            "routes": mod_routes,
             "exports": hit.get("exports") or [],
             "imports": hit.get("imports") or [],
             "imported_by": hit.get("imported_by") or [],
@@ -1147,8 +1161,8 @@ class SWJREngine:
             "code": code,
         }
 
-    def brief(self, bundle_id: str, *, limit_modules: int = 12) -> dict[str, Any]:
-        """One-call whole-bundle comprehension brief: role, detected libraries, app vs vendor split, top app module cards, endpoints grouped by module, and unread coverage."""
+    def brief(self, bundle_id: str, *, limit_modules: int = 12, detail: str = "summary") -> dict[str, Any]:
+        """One-call whole-bundle comprehension brief: role, detected libraries, app vs vendor split, top app module cards, and unread coverage."""
         row = self._require_bundle(bundle_id)
         lines = tuple(str(row["beautified_text"]).splitlines())
         out = json.loads(row["outline_json"] or "{}")
@@ -1163,6 +1177,7 @@ class SWJREngine:
             sourcemap_url=str(row["sourcemap_url"] or ""),
             sourcemap_files_count=len(sm_paths),
             limit_modules=limit_modules,
+            detail=detail,
         )
         cov = data.get("coverage") or {}
         hints: list[str] = []

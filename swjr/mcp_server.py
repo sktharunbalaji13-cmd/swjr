@@ -102,11 +102,11 @@ def build_swjr_mcp(db_path: str | Path | None = None) -> Any:
         description=(
             "One-call whole-bundle comprehension brief: infers bundle_role (app_logic/vendor_heavy/runtime_manifest/obfuscated), "
             "fingerprints detected libraries + versions, separates app vs vendor modules, returns top app module semantic cards "
-            "(routes, strings, exports, imports, imported_by), groups endpoints by module, and reports explicit unread coverage."
+            "(routes, strings, exports, imports, imported_by), and reports explicit unread coverage. Use detail='summary' (default) or 'full'."
         ),
     )
-    async def swjr_brief(bundle_id: str, limit_modules: int = 12) -> dict[str, Any]:
-        return await _safe_call(engine.brief, bundle_id, limit_modules=limit_modules)
+    async def swjr_brief(bundle_id: str, limit_modules: int = 12, detail: str = "summary") -> dict[str, Any]:
+        return await _safe_call(engine.brief, bundle_id, limit_modules=limit_modules, detail=detail)
 
     @mcp.tool(
         name="swjr_trace",
@@ -231,13 +231,14 @@ def build_swjr_mcp(db_path: str | Path | None = None) -> Any:
 
     @mcp.tool(
         name="swjr_modules",
-        description="List indexed Webpack/bundler modules sorted app-first (hides fingerprinted vendor libs unless include_vendor=True) with query filter (search_in='all'|'meta'|'code', default 'all') and pagination.",
+        description="List indexed Webpack/bundler modules sorted app-first (hides vendor libs unless include_vendor=True or only_vendor=True) with query filter (search_in='all'|'meta'|'code', includes vendor_lib) and pagination.",
     )
     async def swjr_modules(
         bundle_id: str,
         query: str = "",
         search_in: str = "all",
         include_vendor: bool = False,
+        only_vendor: bool = False,
         offset: int = 0,
         limit: int = 40,
     ) -> dict[str, Any]:
@@ -247,6 +248,7 @@ def build_swjr_mcp(db_path: str | Path | None = None) -> Any:
             query=query,
             search_in=search_in,
             include_vendor=include_vendor,
+            only_vendor=only_vendor,
             offset=offset,
             limit=limit,
         )

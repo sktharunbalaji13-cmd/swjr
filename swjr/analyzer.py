@@ -770,13 +770,16 @@ def build_bundle_brief(
     sourcemap_url: str = "",
     sourcemap_files_count: int = 0,
     limit_modules: int = 12,
+    detail: str = "summary",
 ) -> dict[str, Any]:
     """Build a single-call whole-bundle comprehension brief + per-module semantic cards.
 
     Separates app modules from vendor/library modules, ranks app modules by business-logic
-    density (API routes, meaningful strings, exports, callers), groups endpoints by module,
-    and surfaces explicit ``coverage`` unread counts so agents never mistake a summary for the whole file.
+    density (API routes, meaningful strings, exports, callers), and surfaces explicit
+    ``coverage`` unread counts. Use ``detail='summary'`` (default, compact) or ``'full'``
+    (adds ``endpoints_by_module``).
     """
+    is_full = (detail or "summary").strip().lower() == "full"
     obf = outline.get("obfuscation") or {}
     libs = list(outline.get("libraries") or [])
     js_chunks = [c for c in chunks if c.get("kind") != "css_chunk"]
@@ -784,10 +787,10 @@ def build_bundle_brief(
     app_mods = [m for m in modules if not m.get("is_vendor")]
     vendor_mods = [m for m in modules if m.get("is_vendor")]
 
-    # Infer bundle role
+    # Infer bundle role (catch chunk-map runtimes with many JS/CSS chunk mappings and <= 5 modules)
     if obf.get("obfuscated"):
         role = "obfuscated_challenge"
-    elif len(modules) == 0 and len(js_chunks) >= 5:
+    elif (len(modules) <= 5 and (len(js_chunks) >= 5 or len(css_chunks) >= 5)):
         role = "runtime_manifest"
     elif len(modules) > 0 and len(vendor_mods) >= len(modules) * 0.7:
         role = "vendor_heavy"
@@ -867,9 +870,10 @@ def build_bundle_brief(
         for mid, rlist in sorted(routes_by_mod.items(), key=lambda kv: -len(kv[1]))[:12]
     ]
     routes_total = int(outline.get("api_routes_total") or len(outline.get("api_routes") or []))
-    routes_shown = sum(len(x["routes"]) for x in endpoints_by_module)
+    routes_shown = sum(len(c["routes"]) for c in top_cards)
 
-    return {
+    res_brief: dict[str, Any] = {
+        "detail": "full" if is_full else "summary",
         "bundle_role": role,
         "bundler": outline.get("bundler", "plain"),
         "total_lines": len(lines),
@@ -881,7 +885,6 @@ def build_bundle_brief(
             "vendor_modules": len(vendor_mods),
         },
         "top_app_modules": top_cards,
-        "endpoints_by_module": endpoints_by_module,
         "secrets_total": quick.get("secrets_total", 0),
         "secrets_preview": (quick.get("secrets") or [])[:5],
         "hosts_total": quick.get("hosts_total", 0),
@@ -905,6 +908,9 @@ def build_bundle_brief(
             "js_chunks_discovered": len(js_chunks),
         },
     }
+    if is_full:
+        res_brief["endpoints_by_module"] = endpoints_by_module
+    return res_brief
 
 
 def trace_module_flow(
@@ -985,11 +991,26 @@ def trace_module_flow(
             rec["imports_target"] = via
         return rec
 
+    # Detect explicit Webpack entry points in this bundle (e.g. `e.s = 98898` or `e.O(0, [...], () => e(98898))`)
+    webpack_entries: set[str] = set()
+    for ln in lines[-200:]:
+        for em in re.finditer(r"""\b[A-Za-z_$]\w{0,3}\.s\s*=\s*(\d{1,8})|\b[A-Za-z_$]\w{0,3}\.O\([^)]*=>\s*[A-Za-z_$]\w{0,3}\(\s*(\d{1,8})\s*\)""", ln):
+            eid = em.group(1) or em.group(2)
+            if eid:
+                webpack_entries.add(eid)
+
     depth_cap = max(1, min(8, int(max_depth)))
     visited: set[str] = set(seed_ids)
     frontier: list[tuple[str, int]] = [(sid, 0) for sid in seed_ids]
     upstream: list[dict[str, Any]] = []
     entry_points: list[str] = []
+    max_depth_frontier: list[str] = []
+
+    # Check if any seed module is itself a root/entry point
+    for sid in seed_ids:
+        smod = by_id.get(sid)
+        if smod and (not (smod.get("imported_by") or []) or sid in webpack_entries) and sid not in entry_points:
+            entry_points.append(sid)
 
     while frontier and len(upstream) < 80:
         cur_id, d = frontier.pop(0)
@@ -997,9 +1018,11 @@ def trace_module_flow(
         if not cur_mod:
             continue
         callers = list(cur_mod.get("imported_by") or [])
-        if d > 0 and not callers and cur_id not in entry_points:
+        if d > 0 and (not callers or cur_id in webpack_entries) and cur_id not in entry_points:
             entry_points.append(cur_id)
         if d >= depth_cap:
+            if callers and cur_id not in max_depth_frontier:
+                max_depth_frontier.append(cur_id)
             continue
         for caller_id in callers:
             cid = str(caller_id)
@@ -1009,7 +1032,7 @@ def trace_module_flow(
             upstream.append(_hop(cid, d + 1, via=cur_id))
             frontier.append((cid, d + 1))
             caller_mod = by_id.get(cid)
-            if caller_mod and not (caller_mod.get("imported_by") or []) and cid not in entry_points:
+            if caller_mod and (not (caller_mod.get("imported_by") or []) or cid in webpack_entries) and cid not in entry_points:
                 entry_points.append(cid)
 
     downstream: list[dict[str, Any]] = []
@@ -1030,5 +1053,6 @@ def trace_module_flow(
         "upstream_callers_count": len(upstream),
         "upstream_callers": upstream,
         "entry_points": entry_points[:20],
+        "max_depth_frontier": max_depth_frontier[:15],
         "downstream_deps": downstream[:20],
     }

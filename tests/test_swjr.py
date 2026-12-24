@@ -839,3 +839,24 @@ def test_v23_brief_vendor_separation_trace_and_hidden_sourcemap_probe(tmp_path: 
     assert probed["sourcemap_files"] == 1
     assert probed["sourcemap_auto_probed"] is True
     assert "HIDDEN SOURCE MAP DISCOVERED" in probed["sourcemap_finding"]
+
+    # 6. v2.3.1 polish checks: cached load keeps sourcemap_auto_probed & libraries_detected;
+    #    modules(query="axios", search_in="meta", only_vendor=True) works; brief detail="summary" omits endpoints_by_module;
+    #    module() includes routes; runtime bundle classifies as runtime_manifest
+    probed_cached = asyncio.run(eng.load(str(hidden_js)))
+    assert probed_cached["cached"] is True
+    assert probed_cached["sourcemap_auto_probed"] is True
+
+    ax_meta = eng.modules(bid, query="axios", search_in="meta", only_vendor=True)
+    assert ax_meta["filtered_total"] == 1
+    assert ax_meta["modules"][0]["module_id"] == "900"
+
+    assert "endpoints_by_module" not in brief
+    brief_full = eng.brief(bid, detail="full")
+    assert "endpoints_by_module" in brief_full
+
+    assert "/api/v1/checkout/confirm" in m300["routes"]
+
+    rt_js = 'c.u=function(e){return 1===e?"a.js":2===e?"b.js":3===e?"c.js":4===e?"d.js":5===e?"e.js":e+".js";};'
+    rt_loaded = asyncio.run(eng.load("inline://runtime_only.js", inline_code=rt_js))
+    assert eng.brief(rt_loaded["bundle_id"])["bundle_role"] == "runtime_manifest"
