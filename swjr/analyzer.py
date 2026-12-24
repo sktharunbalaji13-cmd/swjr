@@ -394,7 +394,7 @@ def scan_bundle_security(
                     owner = _find_owning_module(line_no, starts, ordered_mods)
                     if owner:
                         rec["module_id"] = owner["module_id"]
-                        if owner["exports"]:
+                        if is_full and owner["exports"]:
                             rec["module_exports"] = owner["exports"]
                     endpoints.append(rec)
 

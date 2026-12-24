@@ -90,11 +90,36 @@ class SWJRError(ValueError):
         }
 
 
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
+
+
+def _is_non_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if ``ip`` is private/loopback/link-local/reserved, unwrapping NAT64/6to4/v4-mapped IPv6."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_non_public_ip(ip.ipv4_mapped)
+        if ip.sixtofour is not None:
+            return _is_non_public_ip(ip.sixtofour)
+        if ip in _NAT64_WELL_KNOWN or ip in _NAT64_LOCAL:
+            embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            return _is_non_public_ip(embedded_v4)
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
 def default_url_guard(url: str) -> None:
     """Block SSRF targets (cloud metadata, link-local, loopback/private IPs) by default.
 
-    Set ``SWJR_ALLOW_PRIVATE_URLS=1`` or pass a custom ``url_validator`` to permit
-    local/private targets (e.g. localhost dev servers or authorized internal ranges).
+    Transition-prefix aware (NAT64 ``64:ff9b::/96``, 6to4, IPv4-mapped IPv6) so public hosts
+    on IPv6-only / DNS64 networks are allowed while embedded private/metadata IPv4s remain blocked.
+    Set ``SWJR_ALLOW_PRIVATE_URLS=1`` or pass a custom ``url_validator`` to permit local/private targets.
     """
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
@@ -126,7 +151,7 @@ def default_url_guard(url: str) -> None:
             ip = ipaddress.ip_address(host)
         except ValueError:
             ip = None
-        if ip is not None and (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved):
+        if ip is not None and _is_non_public_ip(ip):
             raise SWJRError(
                 "SSRF_BLOCKED",
                 f"Blocked request to non-public IP '{host}'.",
@@ -144,7 +169,7 @@ def default_url_guard(url: str) -> None:
                     rip = ipaddress.ip_address(addr)
                 except ValueError:
                     continue
-                if rip.is_private or rip.is_loopback or rip.is_link_local or rip.is_multicast or rip.is_reserved:
+                if _is_non_public_ip(rip):
                     raise SWJRError(
                         "SSRF_BLOCKED",
                         f"Blocked request to '{host}' (resolves to non-public IP '{addr}').",
@@ -498,11 +523,13 @@ class SWJREngine:
         headers: dict[str, str] | None = None,
         force: bool = False,
         concurrency: int = 4,
+        max_batch: int = 50,
     ) -> dict[str, Any]:
-        """Load up to 25 JS/HTML sources in parallel with bounded concurrency."""
+        """Load up to ``max_batch`` (default 50) JS/HTML sources in parallel with bounded concurrency."""
         if not sources:
             raise SWJRError("INVALID_ARGUMENT", "sources list must not be empty.")
-        batch = [str(s).strip() for s in sources[:25] if str(s).strip()]
+        cap = max(1, min(100, int(max_batch)))
+        batch = [str(s).strip() for s in sources[:cap] if str(s).strip()]
         sem = asyncio.Semaphore(max(1, min(8, int(concurrency))))
 
         async def _one(s: str) -> dict[str, Any]:
@@ -521,7 +548,7 @@ class SWJREngine:
             "ok": True,
             "requested": len(sources),
             "processed": len(batch),
-            "truncated": len(sources) > 25,
+            "truncated": len(sources) > cap,
             "succeeded_count": len(succeeded),
             "failed_count": len(failed),
             "results": results,
@@ -1113,42 +1140,58 @@ class SWJREngine:
         self,
         bundle_id: str,
         *,
-        limit: int = 15,
+        offset: int = 0,
+        limit: int = 25,
         concurrency: int = 4,
         fetch_sourcemap: bool = True,
         headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Resolve and batch-load lazy JS chunks referenced by ``bundle_id``."""
+        """Resolve and batch-load lazy JS chunks referenced by ``bundle_id`` with pagination (``offset``/``limit``)."""
         ch_info = self.chunks(bundle_id)
         urls = [
             str(c["url"])
             for c in ch_info["chunks"]
             if c.get("url") and str(c["url"]).startswith(("http://", "https://"))
         ]
-        cap = max(1, min(25, int(limit)))
-        if not urls:
+        off = max(0, int(offset))
+        cap = max(1, min(50, int(limit)))
+        page_urls = urls[off : off + cap]
+        if not page_urls:
             return {
                 "ok": True,
                 "bundle_id": bundle_id,
-                "loadable_total": 0,
+                "loadable_total": len(urls),
+                "offset": off,
+                "limit": cap,
                 "processed": 0,
+                "remaining": max(0, len(urls) - off),
+                "truncated": False,
+                "next_offset": None,
                 "succeeded_count": 0,
                 "failed_count": 0,
                 "results": [],
                 "hint": ch_info.get("next_hint"),
             }
         batch = await self.load_many(
-            urls[:cap],
+            page_urls,
             fetch_sourcemap=fetch_sourcemap,
             headers=headers,
             concurrency=concurrency,
+            max_batch=cap,
         )
+        end_pos = off + len(page_urls)
+        truncated = end_pos < len(urls)
+        remaining = max(0, len(urls) - end_pos)
         return {
             "ok": True,
             "bundle_id": bundle_id,
             "loadable_total": len(urls),
-            "truncated": len(urls) > cap,
-            **{k: v for k, v in batch.items() if k != "ok"},
+            "offset": off,
+            "limit": cap,
+            "remaining": remaining,
+            "next_offset": end_pos if truncated else None,
+            **{k: v for k, v in batch.items() if k not in ("ok", "truncated")},
+            "truncated": truncated,
         }
 
     def scan(

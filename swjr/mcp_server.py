@@ -244,11 +244,12 @@ def build_swjr_mcp(db_path: str | Path | None = None) -> Any:
 
     @mcp.tool(
         name="swjr_load_chunks",
-        description="Resolve lazy JS chunks for bundle_id (including cross-bundle .u= runtime resolution) and batch-load them in parallel.",
+        description="Resolve lazy JS chunks for bundle_id (including cross-bundle .u= runtime resolution) and batch-load them in parallel with offset/limit pagination (up to 50/page).",
     )
     async def swjr_load_chunks(
         bundle_id: str,
-        limit: int = 15,
+        offset: int = 0,
+        limit: int = 25,
         concurrency: int = 4,
         fetch_sourcemap: bool = True,
         headers: dict[str, str] | None = None,
@@ -256,6 +257,7 @@ def build_swjr_mcp(db_path: str | Path | None = None) -> Any:
         return await _safe_call(
             engine.load_chunks,
             bundle_id,
+            offset=offset,
             limit=limit,
             concurrency=concurrency,
             fetch_sourcemap=fetch_sourcemap,

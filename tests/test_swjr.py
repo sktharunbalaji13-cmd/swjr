@@ -668,3 +668,72 @@ def test_v22_u_template_minicssf_diff_exports_and_scan_totals(tmp_path: Path) ->
     res_mod = eng.modules(mc["bundle_id"], query="authSkipPost")
     assert res_mod["filtered_total"] == 1
     assert res_mod["modules"][0]["module_id"] == "87203"
+
+
+def test_v221_nat64_ssrf_minicssf_urls_and_load_chunks_pagination(tmp_path: Path) -> None:
+    """Regression suite for SWJR v2.2.1: NAT64 IPv6 transition prefix, miniCssF CSS URLs, and load_chunks pagination."""
+    import ipaddress
+    from swjr.engine import _is_non_public_ip
+
+    # P0: NAT64 wrapping public Cloudflare IPv4 (162.159.141.246 -> 64:ff9b::a29f:8df6) MUST be ALLOWED
+    assert _is_non_public_ip(ipaddress.ip_address("64:ff9b::a29f:8df6")) is False
+    # NAT64 wrapping loopback (127.0.0.1 -> 64:ff9b::7f00:1) or metadata (169.254.169.254 -> 64:ff9b::a9fe:a9fe) MUST be BLOCKED
+    assert _is_non_public_ip(ipaddress.ip_address("64:ff9b::7f00:1")) is True
+    assert _is_non_public_ip(ipaddress.ip_address("64:ff9b::a9fe:a9fe")) is True
+    assert _is_non_public_ip(ipaddress.ip_address("127.0.0.1")) is True
+    assert _is_non_public_ip(ipaddress.ip_address("10.0.0.1")) is True
+
+    # P1: miniCssF constructs `assets/css/{name||id}-{hash}.css` resolved via publicPath
+    eng = SWJREngine(db_path=tmp_path / "v221.db")
+    rt_code = (
+        'c.p = "https://static.kwcdn.com/m-assets/";\n'
+        'c.miniCssF = function(e) {\n'
+        '  return "assets/css/" + ({104:"input_ace_question_verify_pc"}[e] || e) + "-" + ({104:"ed13bbd8f6cead01cd72", 200:"abcdef123456"})[e] + ".css";\n'
+        '};\n'
+    )
+    rt = asyncio.run(eng.load("https://static.kwcdn.com/m-assets/assets/modernjs/runtime.js", inline_code=rt_code))
+    ch = eng.chunks(rt["bundle_id"])
+    css_by_id = {c["chunk_id"]: c["url"] for c in ch["css_chunks"]}
+    assert css_by_id["104"] == "https://static.kwcdn.com/m-assets/assets/css/input_ace_question_verify_pc-ed13bbd8f6cead01cd72.css"
+    assert css_by_id["200"] == "https://static.kwcdn.com/m-assets/assets/css/200-abcdef123456.css"
+
+    # P1: load_chunks pagination (offset, next_offset, remaining, truthful truncated NOT overwritten by load_many)
+    port = _free_port()
+
+    class _ChunkSrv(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            body = f"function chunk_{self.path.strip('/').replace('.', '_')}() {{ return 1; }}".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", port), _ChunkSrv)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        base = f"http://127.0.0.1:{port}/"
+        u_entries = ":".join(f'{i}===e?"c{i}.js"' for i in range(1, 6))
+        rt_js = f'c.p="{base}"; c.u=function(e){{return {u_entries}:e+".js";}};'
+        eng_local = SWJREngine(db_path=tmp_path / "v221_local.db", url_validator=lambda _u: None)
+        rt_l = asyncio.run(eng_local.load(base + "runtime.js", inline_code=rt_js))
+
+        p1 = asyncio.run(eng_local.load_chunks(rt_l["bundle_id"], offset=0, limit=2))
+        assert p1["loadable_total"] == 5
+        assert p1["processed"] == 2
+        assert p1["truncated"] is True
+        assert p1["next_offset"] == 2
+        assert p1["remaining"] == 3
+
+        p2 = asyncio.run(eng_local.load_chunks(rt_l["bundle_id"], offset=2, limit=3))
+        assert p2["processed"] == 3
+        assert p2["truncated"] is False
+        assert p2["next_offset"] is None
+        assert p2["remaining"] == 0
+    finally:
+        srv.shutdown()
+        srv.server_close()

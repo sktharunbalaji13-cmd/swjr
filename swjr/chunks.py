@@ -49,8 +49,14 @@ _WEBPACK_PUBLIC_PATH_RE = re.compile(
     r"""\b(?:__webpack_require__|[A-Za-z_$]\w{0,3})\.p\s*=\s*["']((?:https?://|/)[^"'\r\n]{1,200})["']"""
 )
 _U_TERNARY_JS_RE = re.compile(
-    r"""(?:\b(\d{1,6})\s*===?\s*[A-Za-z_$]\w*|\b[A-Za-z_$]\w*\s*===?\s*(\d{1,6}))\s*\?\s*["']([^"'\r\n]{3,200}\.m?js)["']"""
+    r"""(?:\b(\d{1,6})\s*===?\s*[A-Za-z_$]\w*|\b[A-Za-z_$]\w*\s*===?\s*(\d{1,6}))\s*\?\s*["']([^"'\r\n]{1,200}\.m?js)["']"""
 )
+_CSS_PREFIX_RE = re.compile(r"""["']((?:assets|static|_next/static)/[^"'\r\n]{0,60}/)["']""")
+_CSS_NAME_MAP_RE = re.compile(
+    r"""(?:\{|\,)\s*(?:"?(\d{1,6})"?)\s*:\s*"([A-Za-z0-9_.-]{2,80})" """,
+    re.VERBOSE,
+)
+_HEX_HASH_ONLY_RE = re.compile(r"^[0-9a-f]{8,32}$")
 
 
 def _extract_func_body(raw: str, match: re.Match[str], *, max_len: int = 60_000) -> str:
@@ -382,13 +388,22 @@ def discover_lazy_chunks(source: str, base_url: str = "", *, limit: int = 300) -
                 js_chunk_ids.add(cid)
                 _add(f"{cid}.{chash}.js", "chunk_hash_map", chunk_id=cid, resolved=True, resolved_via="u_hash_map")
 
-    # Parse CSS chunks separately from `.miniCssF =` (never mixed with JS cross-bundle resolution!)
+    # Parse CSS chunks separately from `.miniCssF =` (using `<prefix><name || id><sep><hash>.css`)
     css_match = _WEBPACK_MINICSS_RE.search(raw)
     if css_match:
         css_body = _extract_func_body(raw, css_match)
+        pref_m = _CSS_PREFIX_RE.search(css_body)
+        css_prefix = pref_m.group(1) if pref_m else ""
+        css_sep = "-" if ('"-"' in css_body or "'-'" in css_body) else "."
+        css_names: dict[str, str] = {}
+        for nm in _CSS_NAME_MAP_RE.finditer(css_body):
+            ncid, nval = nm.group(1), nm.group(2)
+            if not _HEX_HASH_ONLY_RE.match(nval):
+                css_names[ncid] = nval
         for cm in _WEBPACK_CHUNK_MAP_RE.finditer(css_body):
             cid, chash = cm.group(1), cm.group(2)
-            _add(f"{cid}.{chash}.css", "css_chunk", chunk_id=cid)
+            stem = css_names.get(cid, cid)
+            _add(f"{css_prefix}{stem}{css_sep}{chash}.css", "css_chunk", chunk_id=cid)
 
     # Surface explicit `n.e(5283)` / `__webpack_require__.e(5283)` lazy chunk references
     has_bundler_rt = bool(
