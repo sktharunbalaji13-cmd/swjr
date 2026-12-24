@@ -1,16 +1,10 @@
-"""Semantic JavaScript Outline, Lexer-Based Balanced Extractor, Obfuscation Detector, and Cross-Reference Navigator.
-
-Upgraded in SWJR v2.0.0:
-- Real string/regex/template/comment-aware brace lexer for ``extract_balanced_block``
-  (starts depth at first ``{`` on the signature line so leading ``}),`` never breaks extraction).
-- Recognizes minified Webpack/Babel/esbuild method patterns: ``x(this,"name",function(){``,
-  ``Object.defineProperty(t,"name",…)``, ``__name(fn,"name")``, ``exports.name =``, etc.
-- Real security-relevant DOM sinks/sources + Webpack export maps + static obfuscation detector.
-- Zero silent caps: records full counts and exposes ``truncated`` flags + paginated outline sections.
+"""Semantic JavaScript Outline, Lexer-Based Balanced Extractor, Obfuscation Detector,
+Security Digest Scanner (`swjr_scan`), and Cross-Reference Navigator (SWJR v2.1.0).
 """
 
 from __future__ import annotations
 
+import bisect
 import re
 from typing import Any
 
@@ -37,43 +31,168 @@ _FETCH_CALL_RE = re.compile(
     r"""(?:fetch|axios(?:\.(?:get|post|put|patch|delete))?|\$http)\(\s*["'`]([^"'`\r\n]{2,140})["'`]""",
     re.IGNORECASE,
 )
+_HTTP_METHOD_RE = re.compile(
+    r"""\b(?:method\s*:\s*["'](GET|POST|PUT|PATCH|DELETE)["']|\.(get|post|put|patch|delete)\()""",
+    re.IGNORECASE,
+)
 _GRAPHQL_OP_RE = re.compile(r"""\b(query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]{2,60})\b""")
 _ROLE_FLAG_RE = re.compile(
     r"""\b(isAdmin|isSuperAdmin|hasRole|hasPermission|canEdit|canDelete|featureFlags?|enableAdmin|betaFeature|permissions?\.[A-Za-z0-9_]+|userRole|accountType|isStaff|isInternal)\b"""
 )
-_DOM_SINK_RE = re.compile(
-    r"""\b(addEventListener\(\s*["']message["']|postMessage\(|window\.open\(|location\.(?:href|hash|search|assign|replace)\b|document\.write\(|insertAdjacentHTML\(|outerHTML\s*=|innerHTML\s*=|dangerouslySetInnerHTML|\beval\(|new\s+Function\(|setAttribute\(\s*["']on|srcdoc\s*=|window\.name\b|document\.domain\b)"""
+
+# P1-6: Split DOM sinks vs sources vs postMessage handlers (no window.location.href read noise!)
+_DOM_REAL_SINK_RE = re.compile(
+    r"""(\blocation(?:\.href)?\s*=(?!=)|\blocation\.(?:assign|replace)\(|\bdocument\.write\(|\binsertAdjacentHTML\(|\bouterHTML\s*=(?!=)|\binnerHTML\s*=(?!=)|\beval\(|\bnew\s+Function\(|\bsetAttribute\(\s*["']on|\bsrcdoc\s*=(?!=)|\bdocument\.domain\s*=(?!=)|\bwindow\.open\()"""
 )
-_REACT_PROP_NOISE_RE = re.compile(r"""^\s*(?:["']?dangerouslySetInnerHTML["']?\s*[:!=]|if\s*\(\s*["']dangerouslySetInnerHTML["'])""")
+_DOM_SOURCE_RE = re.compile(r"""(\blocation\.(?:search|hash)\b|\bwindow\.name\b|\bdocument\.referrer\b)""")
+_DOM_MSG_RE = re.compile(r"""(\baddEventListener\(\s*["']message["']|\bpostMessage\()""")
+_POSTMSG_WILDCARD_RE = re.compile(r"""postMessage\([^)\n]{1,220},\s*["']\*["']\s*\)""")
+
 _GENERIC_LIB_SYMBOLS = frozenset(
-    {"toJSON", "toString", "valueOf", "read", "write", "remove", "get", "set", "has", "clear", "next", "done", "push", "pop", "slice", "split", "join", "map", "filter", "reduce", "forEach", "keys", "values", "entries", "clone", "merge", "extend", "trim", "pad"}
+    {
+        "toJSON",
+        "toString",
+        "valueOf",
+        "read",
+        "write",
+        "remove",
+        "get",
+        "set",
+        "has",
+        "clear",
+        "next",
+        "done",
+        "push",
+        "pop",
+        "slice",
+        "split",
+        "join",
+        "map",
+        "filter",
+        "reduce",
+        "forEach",
+        "keys",
+        "values",
+        "entries",
+        "clone",
+        "merge",
+        "extend",
+        "trim",
+        "pad",
+    }
 )
 
 # Static obfuscation heuristics (no eval ever!)
 _HEX_IDENT_RE = re.compile(r"\b_0x[0-9a-f]{3,10}\b")
 _FROM_CHAR_CODE_RE = re.compile(r"String\.fromCharCode\(")
+_REGEX_RANGE_ESCAPE_RE = re.compile(r"\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4})-\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4})")
+
+# Secret & security scan patterns for `swjr_scan`
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("google_firebase_api_key", re.compile(r"\b(AIza[0-9A-Za-z_-]{32,45})\b")),
+    ("aws_access_key", re.compile(r"\b(AKIA[0-9A-Z]{16})\b")),
+    ("stripe_key", re.compile(r"\b((?:sk|pk|rk)_(?:live|test)_[0-9A-Za-z]{16,})\b")),
+    ("github_token", re.compile(r"\b(gh[pousr]_[A-Za-z0-9_]{30,})\b")),
+    ("slack_token", re.compile(r"\b(xox[baprs]-[0-9A-Za-z-]{10,})\b")),
+    ("jwt_literal", re.compile(r"\b(eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b")),
+    ("private_key_pem", re.compile(r"(-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)")),
+    ("bearer_literal", re.compile(r"""["'](Bearer\s+[A-Za-z0-9_\-.]{20,})["']""")),
+    ("firebase_config", re.compile(r"""\b(projectId|authDomain|storageBucket|messagingSenderId)\s*:\s*["']([^"']{3,80})["']""")),
+)
+_STORAGE_KEY_RE = re.compile(
+    r"""\b(?:localStorage|sessionStorage)\.(?:getItem|setItem|removeItem)\(\s*["']([^"']{1,80})["']"""
+)
+_WS_URL_RE = re.compile(r"""["'`](wss?://[^\s"'`]{4,140})["'`]""", re.IGNORECASE)
+_HOST_URL_RE = re.compile(r"""["'`](https?://([A-Za-z0-9.-]+\.[A-Za-z]{2,})(?::\d+)?(?:/[^"'`\s]{0,80})?)["'`]""")
+_COMMON_PUBLIC_HOSTS = frozenset(
+    {
+        "www.w3.org",
+        "w3.org",
+        "schema.org",
+        "example.com",
+        "reactjs.org",
+        "react.dev",
+        "developer.mozilla.org",
+        "github.com",
+        "npmjs.com",
+        "www.googletagmanager.com",
+        "www.google-analytics.com",
+        "fonts.googleapis.com",
+        "fonts.gstatic.com",
+    }
+)
 
 
 def detect_obfuscation(source: str, lines: tuple[str, ...]) -> dict[str, Any]:
-    """Static heuristic detector for obfuscated JS (obfuscator.io, Akamai/DataDome challenges, etc.)."""
+    """Static heuristic detector for obfuscated JS (obfuscator.io, WAF challenges, etc.).
+
+    Ignores Unicode/emoji regex character-class ranges (e.g. ``\\xdf-\\xf6`` in React/lodash)
+    to avoid false positives on normal minified bundles.
+    """
     raw = source or ""
     sample = raw[:120_000]
     hex_idents = set(_HEX_IDENT_RE.findall(sample))
     signals: list[str] = []
-    if len(hex_idents) >= 12:
+    if len(hex_idents) >= 8:
         signals.append(f"hex_obfuscated_identifiers({len(hex_idents)})")
-    if len(_FROM_CHAR_CODE_RE.findall(sample)) >= 6:
-        signals.append("heavy_String.fromCharCode")
-    if sample.count("\\x") >= 40 or sample.count("\\u00") >= 40:
-        signals.append("hex_or_unicode_escaped_strings")
-    if "atob(" in sample and len(hex_idents) >= 5:
+    fcc_count = len(_FROM_CHAR_CODE_RE.findall(sample))
+    if fcc_count >= 12:
+        signals.append(f"heavy_String.fromCharCode({fcc_count})")
+    # Strip regex character ranges like \xdf-\xf6 before counting raw hex escapes
+    cleaned = _REGEX_RANGE_ESCAPE_RE.sub("", sample)
+    raw_hex_esc = cleaned.count("\\x")
+    if raw_hex_esc >= 120 and (len(hex_idents) >= 3 or "atob(" in sample or fcc_count >= 3):
+        signals.append(f"heavy_hex_escaped_strings({raw_hex_esc})")
+    if "atob(" in sample and len(hex_idents) >= 4:
         signals.append("base64_string_decoding_with_hex_idents")
+
     obfuscated = len(signals) >= 1
     return {
         "obfuscated": obfuscated,
-        "obfuscation_signals": signals,
+        "signals": signals,
+        "reason": "; ".join(signals) if signals else None,
         "hex_identifier_count": len(hex_idents),
     }
+
+
+def _classify_dom_line(lines: tuple[str, ...], idx_0: int) -> dict[str, Any] | None:
+    """Classify a line as a real DOM sink, DOM source, or postMessage handler."""
+    ln = lines[idx_0]
+    line_no = idx_0 + 1
+    mm = _DOM_MSG_RE.search(ln)
+    if mm:
+        pat = mm.group(1)
+        rec: dict[str, Any] = {
+            "kind": "handler",
+            "pattern": pat,
+            "line": line_no,
+            "preview": ln.strip()[:120],
+        }
+        if "postMessage" in pat:
+            rec["wildcard_origin"] = bool(_POSTMSG_WILDCARD_RE.search(ln))
+        else:
+            window = "\n".join(lines[idx_0 : min(len(lines), idx_0 + 16)])
+            rec["has_origin_check"] = bool(re.search(r"\.origin\b", window))
+        return rec
+
+    sm = _DOM_REAL_SINK_RE.search(ln)
+    if sm:
+        return {
+            "kind": "sink",
+            "pattern": sm.group(1).strip(),
+            "line": line_no,
+            "preview": ln.strip()[:120],
+        }
+
+    srcm = _DOM_SOURCE_RE.search(ln)
+    if srcm:
+        return {
+            "kind": "source",
+            "pattern": srcm.group(1).strip(),
+            "line": line_no,
+            "preview": ln.strip()[:120],
+        }
+    return None
 
 
 def build_semantic_outline(
@@ -83,6 +202,7 @@ def build_semantic_outline(
     modules: list[dict[str, Any]] | None = None,
     modules_total: int = 0,
     modules_truncated: bool = False,
+    modules_reliable: bool = True,
     chunks_count: int = 0,
     sourcemap_files_count: int = 0,
     obfuscation: dict[str, Any] | None = None,
@@ -97,22 +217,23 @@ def build_semantic_outline(
     seen_gql: set[str] = set()
     role_flags: list[dict[str, Any]] = []
     seen_flags: set[str] = set()
-    dom_sinks: list[dict[str, Any]] = []
+    dom_items: list[dict[str, Any]] = []
     module_exports: list[dict[str, Any]] = []
 
     for mod in (modules or []):
         exps = mod.get("exports") or []
         if exps:
             module_exports.append(
-                {"module_id": mod["module_id"], "line": mod["start_line"], "exports": exps[:15]}
+                {"module_id": mod["module_id"], "line": mod["start_line"], "exports": exps[:20]}
             )
 
-    for idx, ln in enumerate(lines, start=1):
+    for idx_0, ln in enumerate(lines):
+        idx = idx_0 + 1
         if len(app_symbols) + len(lib_symbols) < 1500:
             fm = _FUNC_DEF_RE.match(ln) or _METHOD_DEF_RE.match(ln) or _MINIFIED_METHOD_RE.search(ln)
             if fm:
                 name = next((g for g in fm.groups() if g), "")
-                if name and len(name) >= 2 and name not in seen_syms:
+                if name and len(name) >= 3 and name not in seen_syms:
                     seen_syms.add(name)
                     rec = {"name": name, "line": idx, "preview": ln.strip()[:110]}
                     if name in _GENERIC_LIB_SYMBOLS or name.startswith("_0x"):
@@ -146,48 +267,228 @@ def build_semantic_outline(
                     seen_flags.add(fl)
                     role_flags.append({"flag": fl, "line": idx})
 
-        if len(dom_sinks) < 200:
-            bm = _DOM_SINK_RE.search(ln)
-            if bm and not _REACT_PROP_NOISE_RE.match(ln):
-                dom_sinks.append({"pattern": bm.group(1), "line": idx, "preview": ln.strip()[:120]})
+        if len(dom_items) < 250:
+            dom_rec = _classify_dom_line(lines, idx_0)
+            if dom_rec is not None:
+                dom_items.append(dom_rec)
 
-    # Rank app-relevant symbols ahead of generic library methods
     ordered_symbols = app_symbols + lib_symbols
-    obf = obfuscation or {"obfuscated": False, "obfuscation_signals": []}
+    obf = obfuscation or {"obfuscated": False, "signals": [], "reason": None, "hex_identifier_count": 0}
     return {
         "bundler": bundler,
         "total_lines": len(lines),
-        "obfuscated": bool(obf.get("obfuscated")),
-        "obfuscation_signals": list(obf.get("obfuscation_signals") or []),
+        "obfuscation": {
+            "obfuscated": bool(obf.get("obfuscated")),
+            "signals": list(obf.get("signals") or []),
+            "reason": obf.get("reason"),
+            "hex_identifier_count": int(obf.get("hex_identifier_count") or 0),
+        },
         "modules_total": modules_total or len(modules or []),
         "modules_indexed": len(modules or []),
         "modules_truncated": bool(modules_truncated),
-        "lazy_chunks_found": chunks_count,
-        "sourcemap_files": sourcemap_files_count,
+        "modules_reliable": bool(modules_reliable),
+        "lazy_chunks_count": chunks_count,
+        "sourcemap_files_count": sourcemap_files_count,
         "symbols_total": len(ordered_symbols),
         "symbols": ordered_symbols,
-        "module_exports": module_exports[:200],
+        "module_exports_total": len(module_exports),
+        "module_exports": module_exports[:500],
         "api_routes_total": len(api_routes),
         "api_routes": api_routes,
         "graphql_ops_total": len(graphql_ops),
         "graphql_ops": graphql_ops,
         "role_and_feature_flags_total": len(role_flags),
         "role_and_feature_flags": role_flags,
-        "dom_and_message_handlers_total": len(dom_sinks),
-        "dom_and_message_handlers": dom_sinks,
+        "dom_and_message_handlers_total": len(dom_items),
+        "dom_and_message_handlers": dom_items,
     }
+
+
+def _build_module_lookup(modules: list[dict[str, Any]]) -> tuple[list[int], list[dict[str, Any]]]:
+    ordered = sorted(modules, key=lambda m: int(m.get("start_line") or 0))
+    starts = [int(m.get("start_line") or 0) for m in ordered]
+    return starts, ordered
+
+
+def _find_owning_module(line_no: int, starts: list[int], ordered: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not starts:
+        return None
+    pos = bisect.bisect_right(starts, line_no) - 1
+    if pos >= 0:
+        mod = ordered[pos]
+        if int(mod.get("start_line") or 0) <= line_no <= int(mod.get("end_line") or 0):
+            return {
+                "module_id": mod.get("module_id"),
+                "exports": (mod.get("exports") or [])[:5],
+            }
+    return None
+
+
+def scan_bundle_security(
+    lines: tuple[str, ...],
+    *,
+    modules: list[dict[str, Any]] | None = None,
+    sourcemap_url: str = "",
+    sourcemap_files_count: int = 0,
+    checks: list[str] | None = None,
+    limit_per_check: int = 40,
+) -> dict[str, Any]:
+    """One-call ranked bug-bounty security digest with owning-module attribution."""
+    all_checks = {"endpoints", "secrets", "dom", "graphql", "websockets", "storage", "hosts", "sourcemap"}
+    active = {c.strip().lower() for c in checks if c.strip()} & all_checks if checks else all_checks
+    cap = max(5, min(200, int(limit_per_check)))
+    starts, ordered_mods = _build_module_lookup(modules or [])
+
+    endpoints: list[dict[str, Any]] = []
+    seen_ep: set[str] = set()
+    secrets: list[dict[str, Any]] = []
+    seen_sec: set[tuple[str, str]] = set()
+    dom_sinks: list[dict[str, Any]] = []
+    dom_sources: list[dict[str, Any]] = []
+    postmessage_handlers: list[dict[str, Any]] = []
+    graphql_ops: list[dict[str, Any]] = []
+    seen_gql: set[str] = set()
+    websockets: list[dict[str, Any]] = []
+    seen_ws: set[str] = set()
+    storage_keys: list[dict[str, Any]] = []
+    seen_storage: set[str] = set()
+    hosts: list[dict[str, Any]] = []
+    seen_hosts: set[str] = set()
+
+    for idx_0, ln in enumerate(lines):
+        line_no = idx_0 + 1
+
+        if "endpoints" in active and len(endpoints) < cap:
+            for rm in _API_ROUTE_RE.finditer(ln):
+                route = rm.group(1)
+                if route in seen_ep or _STATIC_FILE_EXT_RE.search(route):
+                    continue
+                seen_ep.add(route)
+                mm = _HTTP_METHOD_RE.search(ln)
+                method = (mm.group(1) or mm.group(2)).upper() if mm else None
+                rec: dict[str, Any] = {"route": route, "line": line_no}
+                if method:
+                    rec["method"] = method
+                owner = _find_owning_module(line_no, starts, ordered_mods)
+                if owner:
+                    rec["module_id"] = owner["module_id"]
+                    if owner["exports"]:
+                        rec["module_exports"] = owner["exports"]
+                endpoints.append(rec)
+                if len(endpoints) >= cap:
+                    break
+
+        if "secrets" in active and len(secrets) < cap:
+            for kind, pat in _SECRET_PATTERNS:
+                for sm in pat.finditer(ln):
+                    val = sm.group(0) if kind == "firebase_config" else sm.group(1)
+                    key = (kind, val)
+                    if key in seen_sec:
+                        continue
+                    seen_sec.add(key)
+                    srec: dict[str, Any] = {"type": kind, "value": val[:120], "line": line_no}
+                    owner = _find_owning_module(line_no, starts, ordered_mods)
+                    if owner:
+                        srec["module_id"] = owner["module_id"]
+                    secrets.append(srec)
+                    if len(secrets) >= cap:
+                        break
+
+        if "dom" in active:
+            dom_rec = _classify_dom_line(lines, idx_0)
+            if dom_rec is not None:
+                owner = _find_owning_module(line_no, starts, ordered_mods)
+                if owner:
+                    dom_rec["module_id"] = owner["module_id"]
+                if dom_rec["kind"] == "sink" and len(dom_sinks) < cap:
+                    dom_sinks.append(dom_rec)
+                elif dom_rec["kind"] == "source" and len(dom_sources) < cap:
+                    dom_sources.append(dom_rec)
+                elif dom_rec["kind"] == "handler" and len(postmessage_handlers) < cap:
+                    postmessage_handlers.append(dom_rec)
+
+        if "graphql" in active and len(graphql_ops) < cap:
+            for gm in _GRAPHQL_OP_RE.finditer(ln):
+                op = f"{gm.group(1)} {gm.group(2)}"
+                if op not in seen_gql:
+                    seen_gql.add(op)
+                    graphql_ops.append({"operation": op, "line": line_no})
+
+        if "websockets" in active and len(websockets) < cap:
+            for wm in _WS_URL_RE.finditer(ln):
+                u = wm.group(1)
+                if u not in seen_ws:
+                    seen_ws.add(u)
+                    websockets.append({"url": u, "line": line_no})
+
+        if "storage" in active and len(storage_keys) < cap:
+            for stm in _STORAGE_KEY_RE.finditer(ln):
+                k = stm.group(1)
+                if k not in seen_storage:
+                    seen_storage.add(k)
+                    storage_keys.append({"key": k, "line": line_no})
+
+        if "hosts" in active and len(hosts) < cap:
+            for hm in _HOST_URL_RE.finditer(ln):
+                host = hm.group(2).lower()
+                if host not in seen_hosts and host not in _COMMON_PUBLIC_HOSTS:
+                    seen_hosts.add(host)
+                    hosts.append({"host": host, "sample_url": hm.group(1)[:120], "line": line_no})
+
+    digest: dict[str, Any] = {"checks_run": sorted(active)}
+    if "secrets" in active:
+        digest["secrets_count"] = len(secrets)
+        digest["secrets"] = secrets
+    if "endpoints" in active:
+        digest["endpoints_count"] = len(endpoints)
+        digest["endpoints"] = endpoints
+    if "dom" in active:
+        digest["dom_sinks_count"] = len(dom_sinks)
+        digest["dom_sinks"] = dom_sinks
+        digest["dom_sources_count"] = len(dom_sources)
+        digest["dom_sources"] = dom_sources
+        digest["postmessage_handlers_count"] = len(postmessage_handlers)
+        digest["postmessage_handlers"] = postmessage_handlers
+    if "graphql" in active:
+        digest["graphql_ops_count"] = len(graphql_ops)
+        digest["graphql_ops"] = graphql_ops
+    if "websockets" in active:
+        digest["websockets_count"] = len(websockets)
+        digest["websockets"] = websockets
+    if "storage" in active:
+        digest["storage_keys_count"] = len(storage_keys)
+        digest["storage_keys"] = storage_keys
+    if "hosts" in active:
+        digest["hosts_count"] = len(hosts)
+        digest["hosts"] = hosts
+    if "sourcemap" in active:
+        digest["sourcemap_present"] = bool(sourcemap_url or sourcemap_files_count > 0)
+        digest["sourcemap_url"] = sourcemap_url or None
+        digest["sourcemap_files_count"] = sourcemap_files_count
+    return digest
 
 
 def _scan_line_braces(
     ln: str,
     *,
     start_col: int = 0,
+    current_depth: int = 0,
+    seen_open: bool = False,
     in_str: str | None = None,
     in_block_comment: bool = False,
-) -> tuple[int, int, str | None, bool]:
-    """Lexer-accurate brace counter for one line, ignoring braces inside strings, regexes, and comments."""
+    stop_on_zero: bool = False,
+) -> tuple[int, int, int, bool, bool, str | None, bool]:
+    """Lexer-accurate brace scanner for one line, ignoring braces in strings, regexes, and comments.
+
+    Returns ``(opens, closes, end_depth, seen_open, hit_zero, in_str, in_block_comment)``.
+    When ``stop_on_zero=True``, stops mid-line the moment a previously-opened block closes back
+    to depth 0 (preventing sibling chained methods like ``}),x(this,"next",function(){`` from
+    re-opening depth on the closing line).
+    """
     opens = 0
     closes = 0
+    depth = current_depth
+    hit_zero = False
     in_regex = False
     in_regex_class = False
     i = max(0, start_col)
@@ -239,13 +540,20 @@ def _scan_line_braces(
             continue
         if ch == "{":
             opens += 1
+            depth += 1
+            seen_open = True
         elif ch == "}":
             closes += 1
+            if seen_open:
+                depth -= 1
+                if depth <= 0:
+                    hit_zero = True
+                    if stop_on_zero:
+                        break
         i += 1
-    # Single/double quotes cannot span raw newlines
     if in_str in ("'", '"'):
         in_str = None
-    return opens, closes, in_str, in_block_comment
+    return opens, closes, depth, seen_open, hit_zero, in_str, in_block_comment
 
 
 def find_enclosing_block_start(lines: tuple[str, ...], line: int, *, max_walk_up: int = 100) -> int:
@@ -257,9 +565,8 @@ def find_enclosing_block_start(lines: tuple[str, ...], line: int, *, max_walk_up
     balance = 0
     for j in range(idx - 1, max(-1, idx - max_walk_up), -1):
         ln = lines[j]
-        # Ignore leading closing braces on signature lines like `}),x(this,"foo",function() {`
         start_c = ln.find("{") if (_MINIFIED_METHOD_RE.search(ln) and "{" in ln) else 0
-        opens, closes, _, _ = _scan_line_braces(ln, start_col=start_c)
+        opens, closes, _, _, _, _, _ = _scan_line_braces(ln, start_col=start_c)
         balance += closes - opens
         if balance < 0 and (
             _FUNC_DEF_RE.match(ln)
@@ -277,11 +584,16 @@ def extract_balanced_block(
     lines: tuple[str, ...],
     *,
     start_line: int,
+    anchor_col: int = 0,
     max_lines: int = 120,
     max_line_chars: int = 420,
     enclosing: bool = False,
 ) -> dict[str, Any]:
-    """Extract a lexer-accurate balanced ``{ ... }`` block starting at the first ``{`` on/after ``start_line``."""
+    """Extract a lexer-accurate balanced ``{ ... }`` block starting at the first ``{`` on/after ``anchor_col``.
+
+    Stops immediately when depth hits 0 mid-line so chained sibling methods like
+    ``}),x(this,"nextMethod",function() {`` are never over-captured.
+    """
     n = len(lines)
     if n == 0:
         return {"start_line": 1, "end_line": 0, "line_count": 0, "code": "", "truncated": False}
@@ -300,25 +612,23 @@ def extract_balanced_block(
         display = ln if len(ln) <= max_line_chars else f"{ln[:max_line_chars]} …[+{len(ln) - max_line_chars} chars]"
         collected.append(f"{j + 1}: {display}")
 
-        # On the signature line, start counting braces from the FIRST `{` (so leading `}),` never cancels `{`!)
-        start_col = 0
-        if not seen_open and "{" in ln:
-            # Find first real `{` outside strings/comments
-            first_brace = ln.find("{")
+        start_col = anchor_col if j == idx else 0
+        if not seen_open:
+            first_brace = ln.find("{", start_col)
             if first_brace >= 0:
                 start_col = first_brace
 
-        opens, closes, in_str, in_block_comment = _scan_line_braces(
+        _, _, depth, seen_open, hit_zero, in_str, in_block_comment = _scan_line_braces(
             ln,
             start_col=start_col,
+            current_depth=depth,
+            seen_open=seen_open,
             in_str=in_str,
             in_block_comment=in_block_comment,
+            stop_on_zero=True,
         )
-        if opens > 0:
-            seen_open = True
-        depth += opens - closes
         end_idx = j
-        if seen_open and depth <= 0:
+        if seen_open and (hit_zero or depth <= 0):
             break
 
     truncated = (end_idx - idx + 1) >= cap and (not seen_open or depth > 0)
@@ -332,8 +642,8 @@ def extract_balanced_block(
     }
 
 
-def find_symbol_definition_line(lines: tuple[str, ...], symbol: str) -> int | None:
-    """Locate the 1-indexed beautified line defining ``symbol`` across standard & minified bundler patterns."""
+def find_symbol_definition_pos(lines: tuple[str, ...], symbol: str) -> tuple[int, int] | None:
+    """Locate ``(1-indexed line, 0-indexed column)`` defining ``symbol`` across standard & minified patterns."""
     sym = re.escape((symbol or "").strip())
     if not sym:
         return None
@@ -342,16 +652,23 @@ def find_symbol_definition_line(lines: tuple[str, ...], symbol: str) -> int | No
         re.compile(rf"\b(?:const|let|var)\s+{sym}\s*=\s*(?:async\s+)?(?:function|\()"),
         re.compile(rf"\bclass\s+{sym}\b"),
         re.compile(rf"(?:^|\s){sym}\s*:\s*(?:async\s+)?(?:function|\()"),
-        # Minified Babel / Webpack / esbuild method & property definitions:
         re.compile(rf"""[A-Za-z_$]\w*\(\s*this\s*,\s*["']{sym}["']\s*,\s*(?:async\s+)?(?:function|\()"""),
         re.compile(rf"""Object\.defineProperty\(\s*[^,]+,\s*["']{sym}["']"""),
         re.compile(rf"""__name\(\s*[A-Za-z_$][\w$]*\s*,\s*["']{sym}["']"""),
         re.compile(rf"""\b(?:exports|module\.exports|this|[A-Za-z_$]\w*\.prototype)\.{sym}\s*="""),
     )
     for idx, ln in enumerate(lines, start=1):
-        if any(p.search(ln) for p in pats):
-            return idx
+        for p in pats:
+            m = p.search(ln)
+            if m:
+                return idx, m.start()
     return None
+
+
+def find_symbol_definition_line(lines: tuple[str, ...], symbol: str) -> int | None:
+    """Locate the 1-indexed beautified line defining ``symbol``."""
+    pos = find_symbol_definition_pos(lines, symbol)
+    return pos[0] if pos is not None else None
 
 
 def find_symbol_references(

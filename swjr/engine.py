@@ -14,6 +14,7 @@ import ipaddress
 import json
 import os
 import re
+import socket
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -24,8 +25,9 @@ from .analyzer import (
     build_semantic_outline,
     detect_obfuscation,
     extract_balanced_block,
-    find_symbol_definition_line,
+    find_symbol_definition_pos,
     find_symbol_references,
+    scan_bundle_security,
 )
 from .beautifier import beautify_js
 from .chunks import detect_bundler, discover_html_scripts, discover_lazy_chunks, index_webpack_modules
@@ -122,14 +124,32 @@ def default_url_guard(url: str) -> None:
             )
         try:
             ip = ipaddress.ip_address(host)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
-                raise SWJRError(
-                    "SSRF_BLOCKED",
-                    f"Blocked request to non-public IP '{host}'.",
-                    hint="Set SWJR_ALLOW_PRIVATE_URLS=1 or pass a custom url_validator to allow private IPs.",
-                )
         except ValueError:
-            pass  # Regular public hostname
+            ip = None
+        if ip is not None and (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved):
+            raise SWJRError(
+                "SSRF_BLOCKED",
+                f"Blocked request to non-public IP '{host}'.",
+                hint="Set SWJR_ALLOW_PRIVATE_URLS=1 or pass a custom url_validator to allow private IPs.",
+            )
+        if ip is None:
+            # DNS resolution guard: block hostnames that resolve to loopback/private/link-local IPs
+            try:
+                infos = socket.getaddrinfo(host, None)
+            except OSError:
+                infos = []
+            for info in infos:
+                addr = info[4][0]
+                try:
+                    rip = ipaddress.ip_address(addr)
+                except ValueError:
+                    continue
+                if rip.is_private or rip.is_loopback or rip.is_link_local or rip.is_multicast or rip.is_reserved:
+                    raise SWJRError(
+                        "SSRF_BLOCKED",
+                        f"Blocked request to '{host}' (resolves to non-public IP '{addr}').",
+                        hint="Set SWJR_ALLOW_PRIVATE_URLS=1 or pass a custom url_validator to allow private targets.",
+                    )
 
 
 def _is_html_document(raw_text: str, ctype: str, source: str) -> bool:
@@ -388,11 +408,18 @@ class SWJREngine:
                 return res
 
         beautified = beautify_js(raw_text)
-        mod_spans, mods_total, mods_truncated = index_webpack_modules(beautified.lines)
-        modules = [m.to_dict() for m in mod_spans]
+        obf = detect_obfuscation(raw_text, beautified.lines)
+        if obf["obfuscated"]:
+            modules = []
+            mods_total = 0
+            mods_truncated = False
+            modules_reliable = False
+        else:
+            mod_spans, mods_total, mods_truncated = index_webpack_modules(beautified.lines)
+            modules = [m.to_dict() for m in mod_spans]
+            modules_reliable = True
         bundler = detect_bundler(raw_text, url=src, modules_found=mods_total)
         chunks = discover_lazy_chunks(raw_text, base_url=src)
-        obf = detect_obfuscation(raw_text, beautified.lines)
 
         sm_files: dict[str, str] = {}
         sm_url = ""
@@ -420,6 +447,7 @@ class SWJREngine:
             modules=modules,
             modules_total=mods_total,
             modules_truncated=mods_truncated,
+            modules_reliable=modules_reliable,
             chunks_count=len(chunks),
             sourcemap_files_count=len(sm_files),
             obfuscation=obf,
@@ -578,12 +606,12 @@ class SWJREngine:
                 "items": page,
             }
 
-        # section == "all": keep minimal strictly under ~1K tokens with truthful totals & truncation flags
+        # section == "all": keep minimal strictly under <1K tokens with truthful totals & truncation flags
         is_full = (detail or "minimal").strip().lower() == "full"
-        sym_cap = cap if is_full else min(15, cap)
-        route_cap = cap if is_full else min(20, cap)
-        exp_cap = cap if is_full else min(15, cap)
-        small_cap = cap if is_full else min(10, cap)
+        sym_cap = cap if is_full else min(10, cap)
+        route_cap = cap if is_full else min(15, cap)
+        exp_cap = cap if is_full else min(10, cap)
+        small_cap = cap if is_full else min(8, cap)
 
         symbols_all = list(out.get("symbols") or [])
         routes_all = list(out.get("api_routes") or [])
@@ -890,14 +918,16 @@ class SWJREngine:
         row = self._require_bundle(bundle_id)
         lines = tuple(str(row["beautified_text"]).splitlines())
         target_line = line
+        anchor_col = 0
         if symbol and target_line is None:
-            target_line = find_symbol_definition_line(lines, symbol)
-            if target_line is None:
+            pos = find_symbol_definition_pos(lines, symbol)
+            if pos is None:
                 raise SWJRError(
                     "SYMBOL_NOT_FOUND",
                     f"Symbol '{symbol}' not found in bundle '{bundle_id}'.",
                     hint=f"Run swjr_search(bundle_id='{bundle_id}', query='{symbol}') to find its exact line, then call swjr_extract(line=...).",
                 )
+            target_line, anchor_col = pos
         if target_line is None:
             raise SWJRError(
                 "INVALID_ARGUMENT",
@@ -907,6 +937,7 @@ class SWJREngine:
         block = extract_balanced_block(
             lines,
             start_line=target_line,
+            anchor_col=anchor_col,
             max_lines=max_lines,
             enclosing=(not bool(symbol)),
         )
@@ -917,22 +948,37 @@ class SWJREngine:
         bundle_id: str,
         *,
         query: str = "",
+        search_in: str = "meta",
         offset: int = 0,
         limit: int = 40,
     ) -> dict[str, Any]:
-        """List indexed Webpack/bundler modules with spans, real exports, and imports."""
+        """List indexed Webpack/bundler modules with spans, real exports, and imports.
+
+        Set ``search_in='code'`` (or ``'all'``) to find which module contains a given endpoint/symbol string.
+        """
         row = self._require_bundle(bundle_id)
         mods = json.loads(row["modules_json"] or "[]")
         out = json.loads(row["outline_json"] or "{}")
         q = (query or "").strip().lower()
+        mode = (search_in or "meta").strip().lower()
         if q:
-            filtered = [
-                m
-                for m in mods
-                if q in str(m.get("module_id", "")).lower()
-                or any(q in str(e).lower() for e in (m.get("exports") or []))
-                or any(q in str(i).lower() for i in (m.get("imports") or []))
-            ]
+            lines_lower: list[str] | None = None
+            if mode in ("code", "all"):
+                lines_lower = [ln.lower() for ln in str(row["beautified_text"]).splitlines()]
+            filtered = []
+            for m in mods:
+                meta_hit = (
+                    q in str(m.get("module_id", "")).lower()
+                    or any(q in str(e).lower() for e in (m.get("exports") or []))
+                    or any(q in str(i).lower() for i in (m.get("imports") or []))
+                )
+                code_hit = False
+                if lines_lower is not None and (mode == "code" or not meta_hit):
+                    s_i = max(0, int(m.get("start_line") or 1) - 1)
+                    e_i = min(len(lines_lower), int(m.get("end_line") or s_i + 1))
+                    code_hit = any(q in lines_lower[k] for k in range(s_i, e_i))
+                if (mode == "meta" and meta_hit) or (mode == "code" and code_hit) or (mode == "all" and (meta_hit or code_hit)):
+                    filtered.append(m)
         else:
             filtered = mods
         off = max(0, int(offset))
@@ -942,9 +988,11 @@ class SWJREngine:
         return {
             "ok": True,
             "bundle_id": bundle_id,
+            "search_in": mode,
             "modules_indexed": len(mods),
             "modules_total": int(out.get("modules_total") or len(mods)),
             "modules_truncated": bool(out.get("modules_truncated", False)),
+            "modules_reliable": bool(out.get("modules_reliable", True)),
             "filtered_total": len(filtered),
             "offset": off,
             "limit": cap,
@@ -999,22 +1047,84 @@ class SWJREngine:
     def chunks(self, bundle_id: str) -> dict[str, Any]:
         row = self._require_bundle(bundle_id)
         ch = json.loads(row["chunks_json"] or "[]")
-        loadable = [c for c in ch if c.get("url")]
+
+        # Cross-bundle chunk-ID resolution: resolve `chunk:<id>` using cached runtime hash maps
+        unresolved_ids = {
+            str(c.get("chunk_id"))
+            for c in ch
+            if c.get("chunk_id") and str(c.get("url") or "").startswith("chunk:")
+        }
+        resolved_map: dict[str, tuple[str, str]] = {}
+        if unresolved_ids:
+            for meta in self.store.list_bundles():
+                other_id = str(meta["bundle_id"])
+                if other_id == bundle_id:
+                    continue
+                other_row = self.store.get_bundle(other_id)
+                if not other_row:
+                    continue
+                for oc in json.loads(other_row["chunks_json"] or "[]"):
+                    ocid = str(oc.get("chunk_id") or "")
+                    ourl = str(oc.get("url") or "")
+                    if ocid in unresolved_ids and ourl and not ourl.startswith("chunk:"):
+                        resolved_map.setdefault(ocid, (ourl, other_id))
+
+        enriched: list[dict[str, Any]] = []
+        resolved_count = 0
+        for c in ch:
+            item = dict(c)
+            cid = str(item.get("chunk_id") or "")
+            if cid in resolved_map and str(item.get("url") or "").startswith("chunk:"):
+                item["url"], item["resolved_from"] = resolved_map[cid]
+                item["resolved"] = True
+                resolved_count += 1
+            enriched.append(item)
+
+        loadable = [c for c in enriched if c.get("url") and not str(c["url"]).startswith("chunk:")]
         return {
             "ok": True,
             "bundle_id": bundle_id,
             "bundler": row["bundler"],
-            "chunk_count": len(ch),
-            "chunks": ch,
+            "chunk_count": len(enriched),
+            "resolved_from_other_bundles": resolved_count,
+            "chunks": enriched,
             "next_hint": (
                 f"Call swjr_load(source='{loadable[0]['url']}') or swjr_load_many(...) to index lazy chunks."
                 if loadable
                 else (
-                    "Lazy chunk IDs discovered (no full URL template resolved); check the runtime bundle for chunk URL mapping."
-                    if ch
+                    "Lazy chunk IDs discovered (no full URL template resolved); load the webpack runtime bundle to resolve them automatically."
+                    if enriched
                     else "No lazy chunk references found in this bundle."
                 )
             ),
+        }
+
+    def scan(
+        self,
+        bundle_id: str,
+        *,
+        checks: list[str] | None = None,
+        limit_per_check: int = 40,
+    ) -> dict[str, Any]:
+        """One-call ranked security digest: secrets, endpoints+methods+owning module, DOM sinks/sources, postMessage, GraphQL, WebSockets, storage, hosts, and sourcemap."""
+        row = self._require_bundle(bundle_id)
+        lines = tuple(str(row["beautified_text"]).splitlines())
+        mods = json.loads(row["modules_json"] or "[]")
+        sm_paths = self.store.list_sourcemap_paths(bundle_id)
+        digest = scan_bundle_security(
+            lines,
+            modules=mods,
+            sourcemap_url=str(row["sourcemap_url"] or ""),
+            sourcemap_files_count=len(sm_paths),
+            checks=checks,
+            limit_per_check=limit_per_check,
+        )
+        return {
+            "ok": True,
+            "bundle_id": bundle_id,
+            "source": row["source"],
+            "bundler": row["bundler"],
+            **digest,
         }
 
     def diff(self, bundle_id_a: str, bundle_id_b: str) -> dict[str, Any]:

@@ -35,7 +35,7 @@ _CHUNK_URL_RE = re.compile(
 )
 _DYNAMIC_IMPORT_RE = re.compile(r"""import\(\s*["'`]([^"'`\s]{2,160}\.(?:m?js))["'`]\s*\)""")
 _WEBPACK_CHUNK_MAP_RE = re.compile(
-    r"""(?:\{|\,)\s*(?:"?(\d{1,8}|[a-zA-Z0-9_-]{2,40})"?)\s*:\s*"([0-9a-f]{6,24})" """,
+    r"""(?:\{|\,)\s*(?:"?(\d{1,6})"?)\s*:\s*"((?=[0-9a-f]*[a-f])[0-9a-f]{6,24})" """,
     re.VERBOSE,
 )
 _CHUNK_ENSURE_RE = re.compile(r"""\b(?:__webpack_require__|[a-zA-Z_$]\w{0,3})\.e\(\s*["']?(\d{1,8}|[a-zA-Z0-9_-]{2,40})["']?\s*\)""")
@@ -50,7 +50,7 @@ _WEBPACK_MOD_DEF_RE = re.compile(
 )
 # Export map extractor: n.d(t, { login: function(){...}, resetPassword: () => y })
 _WEBPACK_EXPORT_START_RE = re.compile(r"""\b[A-Za-z_$]\w{0,3}\.d\(\s*[A-Za-z_$]\w*\s*,\s*\{""")
-_EXPORT_KEY_RE = re.compile(r"""["']?([A-Za-z_$][A-Za-z0-9_$]{1,60})["']?\s*:""")
+_EXPORT_KEY_RE = re.compile(r"""["']?([A-Za-z_$][A-Za-z0-9_$]{0,60})["']?\s*:""")
 
 
 def _extract_webpack_exports_from_line(ln: str) -> list[str]:
@@ -99,6 +99,7 @@ _NOT_REQUIRE_CALLERS = frozenset(
     {"Array", "Object", "Number", "String", "Boolean", "Set", "Map", "Date", "Error", "RegExp", "Promise", "Symbol", "BigInt", "setTimeout", "setInterval", "parseInt", "parseFloat", "Math", "JSON"}
 )
 
+_SCI_NUM_RE = re.compile(r"^\d+e\d+$", re.IGNORECASE)
 # Common object-literal property names that are NOT bundler module IDs
 _NON_MODULE_PROP_NAMES = frozenset(
     {
@@ -113,6 +114,7 @@ _NON_MODULE_PROP_NAMES = frozenset(
         "mounted",
         "created",
         "updated",
+        "upgrade",
         "destroy",
         "init",
         "open",
@@ -267,14 +269,17 @@ def discover_lazy_chunks(source: str, base_url: str = "", *, limit: int = 200) -
 
     # Extract chunk-id -> hash map (e.g. {5283: "a1b2c3d4"}) and resolve via base_dir
     hash_map: dict[str, str] = {}
+    u_match = _WEBPACK_U_TEMPLATE_RE.search(raw)
     has_bundler_rt = bool(
         _WEBPACK_RE.search(raw[:80_000])
         or _LOADABLE_RE.search(raw[:80_000])
-        or _WEBPACK_U_TEMPLATE_RE.search(raw)
+        or u_match
         or _CHUNK_ENSURE_RE.search(raw)
     )
     if has_bundler_rt:
-        for m in _WEBPACK_CHUNK_MAP_RE.finditer(raw):
+        # Prefer scanning near the runtime `.u =` chunk-URL template when present to avoid config false positives
+        map_region = raw[max(0, u_match.start() - 2000) : u_match.end() + 24000] if u_match else raw
+        for m in _WEBPACK_CHUNK_MAP_RE.finditer(map_region):
             cid, chash = m.group(1), m.group(2)
             hash_map[cid] = chash
             _add(f"{cid}.{chash}.js", "chunk_hash_map", chunk_id=cid)
@@ -304,8 +309,12 @@ def index_webpack_modules(lines: tuple[str, ...], *, max_modules: int = 5000) ->
             i += 1
             continue
         mod_id = m.group(1)
-        # Skip obvious non-module JS object methods (e.g. `fid: function(e)`, `toJSON: function()`)
-        if not mod_id.isdigit() and (mod_id in _NON_MODULE_PROP_NAMES or "/" not in mod_id and len(mod_id) < 4):
+        # Skip obvious non-module JS object methods (e.g. `fid: function(e)`, `49e3: function()`, `upgrade: function()`)
+        if not mod_id.isdigit() and (
+            mod_id in _NON_MODULE_PROP_NAMES
+            or _SCI_NUM_RE.match(mod_id)
+            or ("/" not in mod_id and len(mod_id) < 4)
+        ):
             i += 1
             continue
 
@@ -325,6 +334,8 @@ def index_webpack_modules(lines: tuple[str, ...], *, max_modules: int = 5000) ->
         end = start
         imports: set[str] = set()
         exports: set[str] = set()
+        in_export_map = False
+        export_depth = 0
         j = i
         while j < n and (j - i) < 3000:
             ln = lines[j]
@@ -341,9 +352,41 @@ def index_webpack_modules(lines: tuple[str, ...], *, max_modules: int = 5000) ->
                 if ref_id != mod_id:
                     imports.add(ref_id)
 
-            if len(exports) < 25 and ".d(" in ln:
-                for ek in _extract_webpack_exports_from_line(ln):
-                    exports.add(ek)
+            # Multi-line Webpack `n.d(t, { A: function(){...}, B: () => x })` export collector
+            if len(exports) < 40:
+                if not in_export_map and ".d(" in ln:
+                    em = _WEBPACK_EXPORT_START_RE.search(ln)
+                    if em:
+                        in_export_map = True
+                        export_depth = 1
+                        seg = ln[em.end() :]
+                        top_chars: list[str] = []
+                        for ch in seg:
+                            if ch == "{":
+                                export_depth += 1
+                            elif ch == "}":
+                                export_depth -= 1
+                                if export_depth <= 0:
+                                    in_export_map = False
+                                    break
+                            elif export_depth == 1:
+                                top_chars.append(ch)
+                        for km in _EXPORT_KEY_RE.finditer("".join(top_chars)):
+                            exports.add(km.group(1))
+                elif in_export_map:
+                    top_chars = []
+                    for ch in ln:
+                        if ch == "{":
+                            export_depth += 1
+                        elif ch == "}":
+                            export_depth -= 1
+                            if export_depth <= 0:
+                                in_export_map = False
+                                break
+                        elif export_depth == 1:
+                            top_chars.append(ch)
+                    for km in _EXPORT_KEY_RE.finditer("".join(top_chars)):
+                        exports.add(km.group(1))
 
             end = j + 1
             if seen_open and depth <= 0:

@@ -218,6 +218,7 @@ def test_swjr_inline_base64_sourcemap_and_mcp_server_registration(tmp_path: Path
         "swjr_module",
         "swjr_references",
         "swjr_chunks",
+        "swjr_scan",
         "swjr_diff",
         "swjr_sourcemap_tree",
         "swjr_sourcemap_read",
@@ -443,3 +444,140 @@ def test_v2_temu_audit_p0_regressions(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_v21_retest_fixes_and_swjr_scan(tmp_path: Path) -> None:
+    """Regression suite for every single issue found in the SWJR v2.0.0 Temu re-test."""
+    from swjr.engine import SWJRError, default_url_guard
+    import pytest
+
+    # P0-1: SSRF guard MUST block loopback & RFC1918 private IPs (no longer swallowed by except ValueError!)
+    for blocked_url in (
+        "http://127.0.0.1:19988/",
+        "http://10.0.0.1/internal.js",
+        "http://192.168.1.1/app.js",
+        "http://169.254.169.254/latest/meta-data/",
+    ):
+        with pytest.raises(SWJRError) as exc_info:
+            default_url_guard(blocked_url)
+        assert exc_info.value.error_code == "SSRF_BLOCKED"
+
+    eng = SWJREngine(db_path=tmp_path / "v21.db")
+
+    # P0-2: Multi-line n.d(t, { ... }) exports + P2: swjr_modules(search_in="code") + no 49e3/upgrade fake modules
+    multiline_nd = (
+        '(self.__LOADABLE_LOADED_CHUNKS__=self.__LOADABLE_LOADED_CHUNKS__||[]).push([[5283],{\n'
+        '  87203: function(e, t, n) {\n'
+        '    n.d(t, {\n'
+        '      A: function() { return authSkipPost; },\n'
+        '      Nq: function() { return sendLogin; }\n'
+        '    });\n'
+        '    const cfg = { 49e3: function() { return 1; }, upgrade: function() { return 2; } };\n'
+        '    function authSkipPost() {\n'
+        '      return fetch("/api/bg/sigerus/auth/skip", { method: "POST" });\n'
+        '    }\n'
+        '    return [cfg, authSkipPost];\n'
+        '  }\n'
+        '}]);\n'
+    )
+    ml = asyncio.run(eng.load("inline://multiline_nd.js", inline_code=multiline_nd))
+    ml_id = ml["bundle_id"]
+    assert ml["modules_total"] == 1  # 49e3 and upgrade excluded!
+    m87203 = eng.module(ml_id, "87203")
+    assert set(m87203["exports"]) == {"A", "Nq"}
+
+    exp_sec = eng.outline(ml_id, section="exports")
+    assert exp_sec["total"] == 1
+    assert set(exp_sec["items"][0]["exports"]) == {"A", "Nq"}
+
+    code_mod_search = eng.modules(ml_id, query="authSkipPost", search_in="code")
+    assert code_mod_search["filtered_total"] == 1
+    assert code_mod_search["modules"][0]["module_id"] == "87203"
+
+    # P0-3: No Firebase decimal fake chunks + cross-bundle chunk:136 resolution from runtime bundle
+    runtime_js = (
+        '__webpack_require__.u = function(e) { return e + "." + ({136:"ed13bbd8f6cead01cd72", 5283:"a1b2c3d4e5f6"})[e] + ".js"; };\n'
+        'const firebaseConfig = { apiKey: "AIzaSyDnC1234567890123456789012345678901", messagingSenderId: "262921625321", groupId: "101213", projectId: "whaleco" };\n'
+    )
+    index_js = (
+        '(self.__LOADABLE_LOADED_CHUNKS__=self.__LOADABLE_LOADED_CHUNKS__||[]).push([[6259],{\n'
+        '  100: function(e, t, n) { return n.e(136); }\n'
+        '}]);\n'
+    )
+    rt = asyncio.run(eng.load("https://static.kwcdn.com/m-assets/runtime.js", inline_code=runtime_js))
+    idx = asyncio.run(eng.load("https://static.kwcdn.com/m-assets/index.js", inline_code=index_js))
+
+    rt_chunks = eng.chunks(rt["bundle_id"])
+    rt_ids = {c.get("chunk_id") for c in rt_chunks["chunks"]}
+    assert rt_ids == {"136", "5283"}  # messagingSenderId / groupId must NOT appear!
+
+    idx_chunks = eng.chunks(idx["bundle_id"])
+    assert idx_chunks["resolved_from_other_bundles"] == 1
+    c136 = next(c for c in idx_chunks["chunks"] if c.get("chunk_id") == "136")
+    assert c136["resolved"] is True
+    assert c136["url"] == "https://static.kwcdn.com/m-assets/136.ed13bbd8f6cead01cd72.js"
+
+    # P1-4: React/emoji regexes NOT flagged as obfuscated; real obfuscated script consistent across fresh/cached/outline & skips fake modules
+    emoji_regex_js = "\n".join(f'const re{i} = /[a-z\\xdf-\\xf6\\xf8-\\xff]/g;' for i in range(60))
+    em_res = asyncio.run(eng.load("inline://emoji.js", inline_code=emoji_regex_js))
+    assert em_res["obfuscated"] is False
+
+    obf_js = (
+        "var _0x1a2b=['cookie'];"
+        + ";".join(f"var _0x{2000+i:x}=_0x1a2b[0]" for i in range(15))
+        + "\nYwlVD: function(e, t, n) { return 1; }\n"
+    )
+    obf_fresh = asyncio.run(eng.load("inline://obf_v21.js", inline_code=obf_js))
+    obf_cached = asyncio.run(eng.load("inline://obf_v21.js", inline_code=obf_js))
+    obf_outline = eng.outline(obf_fresh["bundle_id"])
+    assert obf_fresh["obfuscated"] is True
+    assert obf_cached["obfuscated"] is True
+    assert obf_outline["obfuscation"]["obfuscated"] is True
+    assert isinstance(obf_fresh["obfuscation_warning"], str) and obf_fresh["obfuscation_warning"]
+    assert obf_cached["obfuscation_warning"] == obf_fresh["obfuscation_warning"]
+    assert obf_fresh["modules_total"] == 0  # Fake obfuscated modules skipped!
+
+    # P1-5: Chained x(this,"sendEmailCode",function(){...}),x(this,"verifyEmailCode",function(){...}) stops at sendEmailCode's own `}`!
+    chained = (
+        'function wrap() {\n'
+        '}),x(this,"sendEmailCode",function() {\n'
+        '  return fetch("/api/send_email");\n'
+        '}),x(this,"verifyEmailCode",function() {\n'
+        '  return fetch("/api/verify_email");\n'
+        '})\n'
+    )
+    ch_res = asyncio.run(eng.load("inline://chained.js", inline_code=chained))
+    ext_send = eng.extract(ch_res["bundle_id"], symbol="sendEmailCode")
+    assert ext_send["start_line"] == 2
+    assert ext_send["end_line"] == 4
+    assert "send_email" in ext_send["code"]
+    assert "verify_email" not in ext_send["code"]
+
+    # P1-6 & swjr_scan: DOM sink vs source + postMessage wildcard/origin check + Firebase secret + module attribution
+    sec_js = (
+        '(self.__LOADABLE_LOADED_CHUNKS__=self.__LOADABLE_LOADED_CHUNKS__||[]).push([[1],{\n'
+        '  5001: function(e, t, n) {\n'
+        '    n.d(t, { submitOrder: () => go });\n'
+        '    const ref = window.location.href;\n'  # read, NOT a sink!
+        '    const q = location.search;\n'  # source
+        '    location.href = q;\n'  # real sink
+        '    window.parent.postMessage({ token: ref }, "*");\n'  # wildcard handler
+        '    window.addEventListener("message", function(ev) { console.log(ev.data); });\n'  # missing origin check
+        '    localStorage.setItem("auth_token", q);\n'
+        '    const ws = new WebSocket("wss://ws.example.com/live");\n'
+        '    const apiKey = "AIzaSyDnC1234567890123456789012345678901";\n'
+        '    return fetch("/api/v2/orders/submit", { method: "POST" });\n'
+        '  }\n'
+        '}]);\n'
+    )
+    sec_loaded = asyncio.run(eng.load("inline://sec_scan.js", inline_code=sec_js))
+    scan = eng.scan(sec_loaded["bundle_id"])
+    assert scan["ok"] is True
+    assert any(s["type"] == "google_firebase_api_key" and s["module_id"] == "5001" for s in scan["secrets"])
+    assert any(ep["route"] == "/api/v2/orders/submit" and ep["method"] == "POST" and ep["module_id"] == "5001" for ep in scan["endpoints"])
+    assert len(scan["dom_sinks"]) == 1  # window.location.href read NOT counted!
+    assert len(scan["dom_sources"]) == 1
+    assert any(h.get("wildcard_origin") is True for h in scan["postmessage_handlers"])
+    assert any(h.get("has_origin_check") is False for h in scan["postmessage_handlers"])
+    assert any(k["key"] == "auth_token" for k in scan["storage_keys"])
+    assert any(w["url"] == "wss://ws.example.com/live" for w in scan["websockets"])

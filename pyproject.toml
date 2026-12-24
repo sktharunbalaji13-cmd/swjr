@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "swjr"
-version = "2.0.0"
+version = "2.1.0"
 description = "Smart Web JavaScript Reader (SWJR) — Disk-backed, bundler-aware, source-map-integrated MCP server & CLI for AI agents reading large minified web JavaScript."
 readme = "README.md"
 license = {text = "MIT"}
