@@ -213,6 +213,63 @@ _NON_MODULE_PROP_NAMES = frozenset(
 )
 
 
+_LIBRARY_FINGERPRINTS: tuple[tuple[str, re.Pattern[str], re.Pattern[str] | None], ...] = (
+    ("react", re.compile(r"__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED|react\.element|Symbol\.for\(['\"]react\.transitional\.element['\"]\)"), re.compile(r"""(?:react["']?\s*[:=]\s*["']|version\s*[:=]\s*["'])(1[6-9]\.\d+\.\d+[^"']{0,16})["']""")),
+    ("react-dom", re.compile(r"react-dom|__REACT_DEVTOOLS_GLOBAL_HOOK__|createRoot"), None),
+    ("axios", re.compile(r"AxiosError|ERR_BAD_REQUEST|validateStatus.*Axios|isAxiosError"), re.compile(r"""axios["']?\s*[:/]\s*["']?(\d+\.\d+\.\d+)""")),
+    ("firebase", re.compile(r"firebaseapp\.com|@firebase/|initializeApp|getAuth|messagingSenderId"), re.compile(r"""firebase(?:js|[-/])(\d+\.\d+\.\d+)""")),
+    ("qs", re.compile(r"allowPrototypes|arrayLimit.*parseArrays|strictNullHandling"), None),
+    ("lodash", re.compile(r"__lodash_hash_undefined__|lodash|FUNC_ERROR_TEXT"), re.compile(r"""VERSION\s*=\s*["'](4\.\d+\.\d+)["']""")),
+    ("redux", re.compile(r"@@redux/INIT|combineReducers|applyMiddleware"), None),
+    ("zustand", re.compile(r"createStore|useStore.*zustand"), None),
+    ("vue", re.compile(r"__VUE__|createVNode|__v_isRef"), re.compile(r"""vue["']?\s*[:=]\s*["']([23]\.\d+\.\d+)["']""")),
+    ("jquery", re.compile(r"jQuery\.fn\.jquery|Sizzle"), re.compile(r"""jquery\s*[:=]\s*["'](\d+\.\d+\.\d+)["']""", re.IGNORECASE)),
+    ("sentry", re.compile(r"@sentry/|SentryClient|captureException|__SENTRY__"), re.compile(r"""sentry\.javascript\.[a-z]+["']?[^0-9]{0,20}(\d+\.\d+\.\d+)""")),
+    ("core-js", re.compile(r"__core-js_shared__|core-js-pure"), None),
+    ("crypto-js", re.compile(r"CryptoJS|WordArray|CipherParams"), None),
+    ("apollo-graphql", re.compile(r"ApolloClient|InMemoryCache|__APOLLO_CLIENT__"), None),
+    ("nextjs", re.compile(r"__NEXT_DATA__|webpackChunk_N_E|NextRouter"), None),
+)
+
+_VENDOR_MOD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("react", re.compile(r"__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED|react\.element|react\.fragment|react-dom|createFiberFrom")),
+    ("axios", re.compile(r"AxiosError|isAxiosError|ERR_BAD_REQUEST|ERR_CANCELED|transformRequest.*transformResponse")),
+    ("qs", re.compile(r"allowPrototypes|arrayLimit|strictNullHandling|allowDots")),
+    ("firebase", re.compile(r"@firebase/|firebase/auth|firebase/messaging|firebase/analytics|FirebaseError")),
+    ("lodash", re.compile(r"__lodash_hash_undefined__|__lodash_placeholder__|FUNC_ERROR_TEXT")),
+    ("core-js", re.compile(r"__core-js_shared__|es\.promise\.|es\.array\.|es\.object\.")),
+    ("sentry", re.compile(r"SentryClient|__SENTRY__|captureException.*Sentry")),
+    ("redux", re.compile(r"@@redux/INIT|combineReducers|applyMiddleware")),
+    ("jquery", re.compile(r"jQuery\.fn|Sizzle\.selectors")),
+    ("vue", re.compile(r"__VUE__|__v_isRef|createVNode")),
+    ("crypto-js", re.compile(r"CryptoJS|WordArray\.init")),
+    ("polyfill", re.compile(r"regeneratorRuntime|__awaiter|__generator|_regeneratorRuntime")),
+)
+
+
+def detect_libraries(source: str) -> list[dict[str, Any]]:
+    """Fingerprint common frontend libraries (and versions when present) in a JS bundle."""
+    raw = source or ""
+    found: list[dict[str, Any]] = []
+    for name, pat, ver_pat in _LIBRARY_FINGERPRINTS:
+        if pat.search(raw):
+            ver = None
+            if ver_pat is not None:
+                vm = ver_pat.search(raw)
+                if vm:
+                    ver = vm.group(1)
+            found.append({"name": name, "version": ver})
+    return found
+
+
+def _classify_vendor_module(mod_text: str) -> str | None:
+    """Return the vendor library name if a module's body clearly belongs to a 3rd-party library, else None."""
+    for lib, pat in _VENDOR_MOD_PATTERNS:
+        if pat.search(mod_text):
+            return lib
+    return None
+
+
 @dataclass(frozen=True)
 class ModuleSpan:
     module_id: str
@@ -220,6 +277,9 @@ class ModuleSpan:
     end_line: int
     imports: tuple[str, ...]
     exports: tuple[str, ...] = ()
+    imported_by: tuple[str, ...] = ()
+    is_vendor: bool = False
+    vendor_lib: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -227,8 +287,11 @@ class ModuleSpan:
             "start_line": self.start_line,
             "end_line": self.end_line,
             "line_count": max(1, self.end_line - self.start_line + 1),
-            "imports": list(self.imports[:20]),
-            "exports": list(self.exports[:20]),
+            "imports": list(self.imports[:25]),
+            "exports": list(self.exports[:25]),
+            "imported_by": list(self.imported_by[:25]),
+            "is_vendor": self.is_vendor,
+            "vendor_lib": self.vendor_lib,
         }
 
 
@@ -523,6 +586,8 @@ def index_webpack_modules(lines: tuple[str, ...], *, max_modules: int = 5000) ->
 
         total_found += 1
         if len(spans) < max_modules:
+            mod_sample = "\n".join(lines[start - 1 : min(end, start + 60)])
+            vlib = _classify_vendor_module(mod_sample)
             spans.append(
                 ModuleSpan(
                     module_id=mod_id,
@@ -530,8 +595,30 @@ def index_webpack_modules(lines: tuple[str, ...], *, max_modules: int = 5000) ->
                     end_line=end,
                     imports=tuple(sorted(imports)),
                     exports=tuple(sorted(exports)),
+                    is_vendor=vlib is not None,
+                    vendor_lib=vlib,
                 )
             )
         i = max(i + 1, j + 1)
 
-    return spans, total_found, total_found > len(spans)
+    # Build reverse import graph (`imported_by`) across all indexed modules
+    rev: dict[str, list[str]] = {}
+    for sp in spans:
+        for dep in sp.imports:
+            rev.setdefault(dep, []).append(sp.module_id)
+
+    enriched = [
+        ModuleSpan(
+            module_id=sp.module_id,
+            start_line=sp.start_line,
+            end_line=sp.end_line,
+            imports=sp.imports,
+            exports=sp.exports,
+            imported_by=tuple(sorted(set(rev.get(sp.module_id, ())))),
+            is_vendor=sp.is_vendor,
+            vendor_lib=sp.vendor_lib,
+        )
+        for sp in spans
+    ]
+
+    return enriched, total_found, total_found > len(enriched)

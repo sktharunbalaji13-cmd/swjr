@@ -209,6 +209,8 @@ def test_swjr_inline_base64_sourcemap_and_mcp_server_registration(tmp_path: Path
     expected = {
         "swjr_load",
         "swjr_load_many",
+        "swjr_brief",
+        "swjr_trace",
         "swjr_outline",
         "swjr_search",
         "swjr_search_all",
@@ -737,3 +739,103 @@ def test_v221_nat64_ssrf_minicssf_urls_and_load_chunks_pagination(tmp_path: Path
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_v23_brief_vendor_separation_trace_and_hidden_sourcemap_probe(tmp_path: Path) -> None:
+    """Regression suite for SWJR v2.3.0: swjr_brief, vendor fingerprinting, swjr_trace, hidden .js.map auto-probe, and coverage hints."""
+    eng = SWJREngine(db_path=tmp_path / "v23.db")
+
+    # 3-hop app flow (100 CheckoutPage -> 200 PaymentService -> 300 CheckoutAPI) + 1 vendor Axios module (900)
+    app_and_vendor = (
+        '(self.__LOADABLE_LOADED_CHUNKS__=self.__LOADABLE_LOADED_CHUNKS__||[]).push([[7],{\n'
+        '  100: function(e, t, n) {\n'
+        '    n.d(t, { CheckoutPage: () => renderCheckout });\n'
+        '    var svc = n(200);\n'
+        '    function renderCheckout() { return svc.runPayment("order_99"); }\n'
+        '    return renderCheckout;\n'
+        '  },\n'
+        '  200: function(e, t, n) {\n'
+        '    n.d(t, { runPayment: () => run });\n'
+        '    var api = n(300);\n'
+        '    var ax = n(900);\n'
+        '    function run(id) { return api.confirmCheckout(id, ax); }\n'
+        '    return run;\n'
+        '  },\n'
+        '  300: function(e, t, n) {\n'
+        '    n.d(t, { confirmCheckout: () => confirm });\n'
+        '    function confirm(id) {\n'
+        '      localStorage.setItem("checkout_session", id);\n'
+        '      return fetch("/api/v1/checkout/confirm", { method: "POST" });\n'
+        '    }\n'
+        '    return confirm;\n'
+        '  },\n'
+        '  900: function(e, t, n) {\n'
+        '    function AxiosError(msg) { this.code = "ERR_BAD_REQUEST"; this.isAxiosError = true; }\n'
+        '    return AxiosError;\n'
+        '  }\n'
+        '}]);\n'
+    )
+    loaded = asyncio.run(eng.load("inline://checkout_app.js", inline_code=app_and_vendor))
+    bid = loaded["bundle_id"]
+    assert "axios" in loaded["libraries_detected"]
+
+    # 1. Vendor separation in swjr_modules: 900 hidden by default, shown when include_vendor=True
+    app_only = eng.modules(bid, include_vendor=False)
+    assert app_only["app_modules_count"] == 3
+    assert app_only["vendor_modules_count"] == 1
+    assert {m["module_id"] for m in app_only["modules"]} == {"100", "200", "300"}
+
+    all_mods = eng.modules(bid, include_vendor=True)
+    m900 = next(m for m in all_mods["modules"] if m["module_id"] == "900")
+    assert m900["is_vendor"] is True
+    assert m900["vendor_lib"] == "axios"
+
+    # 2. Reverse import graph (`imported_by`) populated on module()
+    m300 = eng.module(bid, "300")
+    assert m300["imported_by"] == ["200"]
+    assert m300["is_vendor"] is False
+
+    # 3. swjr_brief: one-call whole-bundle mental model
+    brief = eng.brief(bid)
+    assert brief["ok"] is True
+    assert brief["bundle_role"] == "mixed_app_and_vendor"
+    assert any(lib["name"] == "axios" for lib in brief["libraries_detected"])
+    assert brief["modules_summary"]["app_modules"] == 3
+    assert brief["modules_summary"]["vendor_modules"] == 1
+    assert brief["top_app_modules"][0]["module_id"] == "300"  # Highest route/export density!
+    assert "/api/v1/checkout/confirm" in brief["top_app_modules"][0]["routes"]
+    assert "checkout_session" in brief["storage_keys"]
+    assert "coverage" in brief
+
+    # 4. swjr_trace: trace endpoint -> owning module 300 -> caller 200 -> entry point 100
+    tr = eng.trace(bid, "/api/v1/checkout/confirm")
+    assert tr["ok"] is True
+    assert tr["seed_modules"][0]["module_id"] == "300"
+    upstream_ids = {u["module_id"] for u in tr["upstream_callers"]}
+    assert upstream_ids == {"200", "100"}
+    assert tr["entry_points"] == ["100"]
+
+    tr_exp = eng.trace(bid, "confirmCheckout")
+    assert tr_exp["ok"] is True
+    assert tr_exp["match_kind"] == "export"
+    assert tr_exp["entry_points"] == ["100"]
+
+    # 5. Aggressive hidden `.js.map` auto-probe (NO sourceMappingURL directive in JS!)
+    hidden_js = tmp_path / "hidden_bundle.js"
+    hidden_map = tmp_path / "hidden_bundle.js.map"
+    hidden_js.write_text("function secretFlow(){return fetch('/api/internal/secret');}\n", encoding="utf-8")
+    hidden_map.write_text(
+        json.dumps(
+            {
+                "version": 3,
+                "sources": ["src/secretFlow.ts"],
+                "sourcesContent": ["export function secretFlow() { return fetch('/api/internal/secret'); }\n"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    probed = asyncio.run(eng.load(str(hidden_js)))
+    assert probed["ok"] is True
+    assert probed["sourcemap_files"] == 1
+    assert probed["sourcemap_auto_probed"] is True
+    assert "HIDDEN SOURCE MAP DISCOVERED" in probed["sourcemap_finding"]

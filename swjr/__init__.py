@@ -1,6 +1,6 @@
 """Smart Web JavaScript Reader (SWJR) — Bundler-aware, disk-backed JS intelligence for AI agents."""
 
-__version__ = "2.2.1"
+__version__ = "2.3.0"
 
 from .engine import SWJREngine, SWJRError
 

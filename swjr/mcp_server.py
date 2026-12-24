@@ -98,6 +98,27 @@ def build_swjr_mcp(db_path: str | Path | None = None) -> Any:
         )
 
     @mcp.tool(
+        name="swjr_brief",
+        description=(
+            "One-call whole-bundle comprehension brief: infers bundle_role (app_logic/vendor_heavy/runtime_manifest/obfuscated), "
+            "fingerprints detected libraries + versions, separates app vs vendor modules, returns top app module semantic cards "
+            "(routes, strings, exports, imports, imported_by), groups endpoints by module, and reports explicit unread coverage."
+        ),
+    )
+    async def swjr_brief(bundle_id: str, limit_modules: int = 12) -> dict[str, Any]:
+        return await _safe_call(engine.brief, bundle_id, limit_modules=limit_modules)
+
+    @mcp.tool(
+        name="swjr_trace",
+        description=(
+            "Trace end-to-end call/import flow for a module_id, API endpoint/route, or export/symbol: resolves the owning "
+            "module(s) and walks the reverse import graph (imported_by) upward to UI/page entry points plus downstream deps."
+        ),
+    )
+    async def swjr_trace(bundle_id: str, target: str, max_depth: int = 4) -> dict[str, Any]:
+        return await _safe_call(engine.trace, bundle_id, target, max_depth=max_depth)
+
+    @mcp.tool(
         name="swjr_outline",
         description=(
             "Return a token-budgeted (<1K tokens in minimal mode) semantic Table of Contents for a loaded bundle "
@@ -210,16 +231,25 @@ def build_swjr_mcp(db_path: str | Path | None = None) -> Any:
 
     @mcp.tool(
         name="swjr_modules",
-        description="List indexed Webpack/bundler modules (id, line span, real multi-line n.d() exports, real imports) with optional query filter (search_in='all'|'meta'|'code', default 'all') and pagination.",
+        description="List indexed Webpack/bundler modules sorted app-first (hides fingerprinted vendor libs unless include_vendor=True) with query filter (search_in='all'|'meta'|'code', default 'all') and pagination.",
     )
     async def swjr_modules(
         bundle_id: str,
         query: str = "",
         search_in: str = "all",
+        include_vendor: bool = False,
         offset: int = 0,
         limit: int = 40,
     ) -> dict[str, Any]:
-        return await _safe_call(engine.modules, bundle_id, query=query, search_in=search_in, offset=offset, limit=limit)
+        return await _safe_call(
+            engine.modules,
+            bundle_id,
+            query=query,
+            search_in=search_in,
+            include_vendor=include_vendor,
+            offset=offset,
+            limit=limit,
+        )
 
     @mcp.tool(
         name="swjr_module",

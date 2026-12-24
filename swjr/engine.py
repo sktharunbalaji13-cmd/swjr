@@ -22,15 +22,23 @@ from urllib.parse import urlparse
 import httpx
 
 from .analyzer import (
+    build_bundle_brief,
     build_semantic_outline,
     detect_obfuscation,
     extract_balanced_block,
     find_symbol_definition_pos,
     find_symbol_references,
     scan_bundle_security,
+    trace_module_flow,
 )
 from .beautifier import beautify_js
-from .chunks import detect_bundler, discover_html_scripts, discover_lazy_chunks, index_webpack_modules
+from .chunks import (
+    detect_bundler,
+    detect_libraries,
+    discover_html_scripts,
+    discover_lazy_chunks,
+    index_webpack_modules,
+)
 from .sourcemap import (
     build_sourcemap_tree,
     decode_inline_sourcemap,
@@ -445,9 +453,11 @@ class SWJREngine:
             modules_reliable = True
         bundler = detect_bundler(raw_text, url=src, modules_found=mods_total)
         chunks = discover_lazy_chunks(raw_text, base_url=src)
+        libraries = detect_libraries(raw_text)
 
         sm_files: dict[str, str] = {}
         sm_url = ""
+        sm_auto_probed = False
         if fetch_sourcemap:
             sm_kind, sm_ref = find_sourcemap_ref(raw_text, bundle_url=src)
             if sm_kind == "inline":
@@ -465,6 +475,34 @@ class SWJREngine:
                 if cand.is_file() and cand.stat().st_size <= MAX_BUNDLE_BYTES:
                     sm_url = str(cand.resolve())
                     sm_files = parse_sourcemap_json(cand.read_text(encoding="utf-8", errors="replace"))
+            elif inline_code is None:
+                # Aggressive hidden source-map auto-probe (`<bundle>.js.map` even without directive!)
+                base_no_q = src.split("?", 1)[0]
+                if base_no_q.lower().endswith((".js", ".mjs")):
+                    probe_target = base_no_q + ".map"
+                    if src.startswith(("http://", "https://")):
+                        try:
+                            old_timeout = self.timeout_seconds
+                            self.timeout_seconds = min(old_timeout, 5.0)
+                            try:
+                                sm_raw, _, _, _ = await self._fetch_text(probe_target, headers=headers)
+                            finally:
+                                self.timeout_seconds = old_timeout
+                            parsed_sm = parse_sourcemap_json(sm_raw)
+                            if parsed_sm:
+                                sm_files = parsed_sm
+                                sm_url = probe_target
+                                sm_auto_probed = True
+                        except Exception:
+                            sm_files = {}
+                    else:
+                        cand = Path(probe_target)
+                        if cand.is_file() and cand.stat().st_size <= MAX_BUNDLE_BYTES:
+                            parsed_sm = parse_sourcemap_json(cand.read_text(encoding="utf-8", errors="replace"))
+                            if parsed_sm:
+                                sm_files = parsed_sm
+                                sm_url = str(cand.resolve())
+                                sm_auto_probed = True
 
         outline = build_semantic_outline(
             beautified.lines,
@@ -476,6 +514,7 @@ class SWJREngine:
             chunks_count=len(chunks),
             sourcemap_files_count=len(sm_files),
             obfuscation=obf,
+            libraries=libraries,
         )
         self.store.save_bundle(
             bundle_id=bundle_id,
@@ -508,9 +547,16 @@ class SWJREngine:
             "modules_truncated": mods_truncated,
             "lazy_chunks_found": len(chunks),
             "sourcemap_files": len(sm_files),
+            "sourcemap_auto_probed": sm_auto_probed,
+            "libraries_detected": [lib["name"] for lib in libraries],
             "obfuscated": bool(obf.get("obfuscated", False)),
             "next_hint": self._build_next_hint(bundle_id, len(sm_files), len(chunks), len(modules)),
         }
+        if sm_auto_probed:
+            res["sourcemap_finding"] = (
+                f"HIDDEN SOURCE MAP DISCOVERED at {sm_url} (no sourceMappingURL directive) — "
+                f"{len(sm_files)} original source files unpacked! Call swjr_sourcemap_tree(bundle_id='{bundle_id}')."
+            )
         if obf.get("obfuscated"):
             res["obfuscation_warning"] = obf.get("reason")
         return res
@@ -556,13 +602,13 @@ class SWJREngine:
 
     @staticmethod
     def _build_next_hint(bundle_id: str, sm_count: int, chunk_count: int, mod_count: int = 0) -> str:
-        bits = [f"Call swjr_outline(bundle_id='{bundle_id}') for a compact Table of Contents"]
+        bits = [f"Call swjr_brief(bundle_id='{bundle_id}') for a one-call whole-bundle mental model"]
         if sm_count > 0:
             bits.append(f"or swjr_sourcemap_tree(bundle_id='{bundle_id}') to browse {sm_count} original source files")
         if mod_count > 0:
-            bits.append(f"or swjr_modules(bundle_id='{bundle_id}') to list {mod_count} indexed modules")
+            bits.append(f"or swjr_modules(bundle_id='{bundle_id}') to inspect {mod_count} indexed modules")
         if chunk_count > 0:
-            bits.append(f"or swjr_chunks(bundle_id='{bundle_id}') to inspect {chunk_count} lazy chunks")
+            bits.append(f"or swjr_chunks(bundle_id='{bundle_id}') to resolve {chunk_count} lazy chunks")
         return "; ".join(bits) + "."
 
     def _require_bundle(self, bundle_id: str) -> dict[str, Any]:
@@ -654,6 +700,18 @@ class SWJREngine:
         flags_slice = flags_all[:small_cap]
         dom_slice = dom_all[:small_cap] if is_full else []
 
+        routes_unread = max(0, len(routes_all) - len(routes_slice))
+        syms_unread = max(0, len(symbols_all) - len(symbols_slice))
+        unread_bits: list[str] = []
+        if routes_unread > 0:
+            unread_bits.append(
+                f"{routes_unread} of {len(routes_all)} routes unread — page with swjr_outline(bundle_id='{bundle_id}', section='routes', offset={len(routes_slice)}, limit=50)"
+            )
+        if syms_unread > 0:
+            unread_bits.append(f"{syms_unread} symbols unread")
+        if not is_full and len(dom_all) > 0:
+            unread_bits.append(f"{len(dom_all)} DOM entries hidden in minimal mode (section='dom' or swjr_scan)")
+
         return {
             "ok": True,
             "bundle_id": bundle_id,
@@ -663,8 +721,11 @@ class SWJREngine:
             "detail": "full" if is_full else "minimal",
             "bundler": out.get("bundler", row["bundler"]),
             "total_lines": out.get("total_lines", row["beautified_lines"]),
+            "libraries": out.get("libraries") or [],
             "modules_indexed": out.get("modules_indexed", out.get("modules_count", 0)),
             "modules_total": out.get("modules_total", out.get("modules_count", 0)),
+            "app_modules_count": out.get("app_modules_count"),
+            "vendor_modules_count": out.get("vendor_modules_count"),
             "modules_truncated": bool(out.get("modules_truncated", False)),
             "lazy_chunks_count": out.get("lazy_chunks_count", 0),
             "sourcemap_files_count": out.get("sourcemap_files_count", 0),
@@ -687,9 +748,17 @@ class SWJREngine:
             "dom_and_message_handlers_total": int(out.get("dom_and_message_handlers_total") or len(dom_all)),
             "dom_and_message_handlers_truncated": len(dom_all) > len(dom_slice),
             "dom_and_message_handlers": dom_slice,
+            "coverage": {
+                "routes_shown": len(routes_slice),
+                "routes_unread": routes_unread,
+                "symbols_shown": len(symbols_slice),
+                "symbols_unread": syms_unread,
+                "dom_unread": max(0, len(dom_all) - len(dom_slice)),
+            },
             "next_hint": (
-                f"Paginate any truncated section with swjr_outline(bundle_id='{bundle_id}', section='routes', offset=20, limit=50), "
-                f"or inspect code with swjr_search / swjr_extract."
+                "; ".join(unread_bits) + "."
+                if unread_bits
+                else f"Full outline shown. Use swjr_brief(bundle_id='{bundle_id}'), swjr_trace, or swjr_extract to inspect logic."
             ),
         }
 
@@ -976,18 +1045,28 @@ class SWJREngine:
         *,
         query: str = "",
         search_in: str = "all",
+        include_vendor: bool = False,
         offset: int = 0,
         limit: int = 40,
     ) -> dict[str, Any]:
-        """List indexed Webpack/bundler modules with spans, real exports, and imports.
+        """List indexed Webpack/bundler modules sorted app-first (vendor modules hidden by default unless ``include_vendor=True``).
 
-        Set ``search_in='code'`` (or ``'all'``) to find which module contains a given endpoint/symbol string.
+        Set ``search_in='all'`` (default), ``'meta'``, or ``'code'`` to find which module contains a given endpoint/symbol string.
         """
         row = self._require_bundle(bundle_id)
-        mods = json.loads(row["modules_json"] or "[]")
+        all_mods = json.loads(row["modules_json"] or "[]")
         out = json.loads(row["outline_json"] or "{}")
+        vendor_count = sum(1 for m in all_mods if m.get("is_vendor"))
+        app_count = len(all_mods) - vendor_count
+
+        # App-first ordering; hide fingerprinted vendor modules by default unless requested or searching explicitly
+        mods = (
+            sorted(all_mods, key=lambda m: (1 if m.get("is_vendor") else 0, int(m.get("start_line") or 0)))
+            if include_vendor
+            else [m for m in all_mods if not m.get("is_vendor")]
+        )
         q = (query or "").strip().lower()
-        mode = (search_in or "meta").strip().lower()
+        mode = (search_in or "all").strip().lower()
         if q:
             lines_lower: list[str] | None = None
             if mode in ("code", "all"):
@@ -1016,8 +1095,11 @@ class SWJREngine:
             "ok": True,
             "bundle_id": bundle_id,
             "search_in": mode,
-            "modules_indexed": len(mods),
-            "modules_total": int(out.get("modules_total") or len(mods)),
+            "include_vendor": include_vendor,
+            "modules_indexed": len(all_mods),
+            "modules_total": int(out.get("modules_total") or len(all_mods)),
+            "app_modules_count": app_count,
+            "vendor_modules_count": vendor_count,
             "modules_truncated": bool(out.get("modules_truncated", False)),
             "modules_reliable": bool(out.get("modules_reliable", True)),
             "filtered_total": len(filtered),
@@ -1059,7 +1141,79 @@ class SWJREngine:
             "total_module_lines": int(hit.get("line_count") or (end - start + 1)),
             "exports": hit.get("exports") or [],
             "imports": hit.get("imports") or [],
+            "imported_by": hit.get("imported_by") or [],
+            "is_vendor": bool(hit.get("is_vendor", False)),
+            "vendor_lib": hit.get("vendor_lib"),
             "code": code,
+        }
+
+    def brief(self, bundle_id: str, *, limit_modules: int = 12) -> dict[str, Any]:
+        """One-call whole-bundle comprehension brief: role, detected libraries, app vs vendor split, top app module cards, endpoints grouped by module, and unread coverage."""
+        row = self._require_bundle(bundle_id)
+        lines = tuple(str(row["beautified_text"]).splitlines())
+        out = json.loads(row["outline_json"] or "{}")
+        mods = json.loads(row["modules_json"] or "[]")
+        ch = json.loads(row["chunks_json"] or "[]")
+        sm_paths = self.store.list_sourcemap_paths(bundle_id)
+        data = build_bundle_brief(
+            lines,
+            outline=out,
+            modules=mods,
+            chunks=ch,
+            sourcemap_url=str(row["sourcemap_url"] or ""),
+            sourcemap_files_count=len(sm_paths),
+            limit_modules=limit_modules,
+        )
+        cov = data.get("coverage") or {}
+        hints: list[str] = []
+        if cov.get("routes_unread", 0) > 0:
+            hints.append(
+                f"{cov['routes_unread']} of {cov['routes_total']} routes unread — page with swjr_outline(bundle_id='{bundle_id}', section='routes', offset=0, limit=50)"
+            )
+        if cov.get("app_modules_unread", 0) > 0:
+            hints.append(
+                f"{cov['app_modules_unread']} app modules unread — inspect with swjr_modules(bundle_id='{bundle_id}') or swjr_trace(bundle_id='{bundle_id}', target=...)"
+            )
+        if cov.get("js_chunks_discovered", 0) > 0:
+            hints.append(
+                f"{cov['js_chunks_discovered']} lazy JS chunks — call swjr_chunks / swjr_load_chunks(bundle_id='{bundle_id}')"
+            )
+        return {
+            "ok": True,
+            "bundle_id": bundle_id,
+            "source": row["source"],
+            **data,
+            "next_hint": "; ".join(hints) + "." if hints else f"Use swjr_trace(bundle_id='{bundle_id}', target=...) or swjr_module to inspect specific flows.",
+        }
+
+    def trace(self, bundle_id: str, target: str, *, max_depth: int = 4) -> dict[str, Any]:
+        """Trace upstream callers (``imported_by``) and downstream dependencies for a module_id, endpoint/route, or export/symbol."""
+        row = self._require_bundle(bundle_id)
+        lines = tuple(str(row["beautified_text"]).splitlines())
+        out = json.loads(row["outline_json"] or "{}")
+        mods = json.loads(row["modules_json"] or "[]")
+        try:
+            traced = trace_module_flow(lines, modules=mods, outline=out, target=target, max_depth=max_depth)
+        except ValueError as exc:
+            raise SWJRError("INVALID_ARGUMENT", str(exc)) from exc
+        if not traced["found"]:
+            return {
+                "ok": False,
+                "error_code": "TARGET_NOT_FOUND",
+                "bundle_id": bundle_id,
+                "target": target,
+                "message": f"Could not resolve '{target}' to any indexed module in bundle '{bundle_id}'.",
+                "hint": f"Pass a module_id from swjr_modules(bundle_id='{bundle_id}'), an export name, or an endpoint/string from swjr_search.",
+            }
+        return {
+            "ok": True,
+            "bundle_id": bundle_id,
+            **traced,
+            "next_hint": (
+                f"Inspect upstream entry point module '{traced['entry_points'][0]}' with swjr_module(bundle_id='{bundle_id}', module_id='{traced['entry_points'][0]}')."
+                if traced.get("entry_points")
+                else f"Inspect seed module '{traced['seed_modules'][0]['module_id']}' with swjr_module(bundle_id='{bundle_id}', module_id='{traced['seed_modules'][0]['module_id']}')."
+            ),
         }
 
     def references(self, bundle_id: str, symbol: str, *, context_lines: int = 2, limit: int = 25) -> dict[str, Any]:

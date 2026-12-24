@@ -206,8 +206,9 @@ def build_semantic_outline(
     chunks_count: int = 0,
     sourcemap_files_count: int = 0,
     obfuscation: dict[str, Any] | None = None,
+    libraries: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Build a complete, non-silently-truncated semantic index over beautified JS lines."""
+    """Build a complete, non-silently-truncated semantic index over beautified JS lines (app-first ranked)."""
     app_symbols: list[dict[str, Any]] = []
     lib_symbols: list[dict[str, Any]] = []
     seen_syms: set[str] = set()
@@ -220,11 +221,22 @@ def build_semantic_outline(
     dom_items: list[dict[str, Any]] = []
     module_exports: list[dict[str, Any]] = []
 
-    for mod in (modules or []):
+    mods_list = list(modules or [])
+    starts, ordered_mods = _build_module_lookup(mods_list)
+    vendor_mod_count = sum(1 for m in mods_list if m.get("is_vendor"))
+    app_mod_count = len(mods_list) - vendor_mod_count
+
+    # Rank app module exports ahead of vendor module exports
+    for mod in sorted(mods_list, key=lambda m: (1 if m.get("is_vendor") else 0, int(m.get("start_line") or 0))):
         exps = mod.get("exports") or []
         if exps:
             module_exports.append(
-                {"module_id": mod["module_id"], "line": mod["start_line"], "exports": exps[:20]}
+                {
+                    "module_id": mod["module_id"],
+                    "line": mod["start_line"],
+                    "is_vendor": bool(mod.get("is_vendor", False)),
+                    "exports": exps[:20],
+                }
             )
 
     for idx_0, ln in enumerate(lines):
@@ -235,8 +247,10 @@ def build_semantic_outline(
                 name = next((g for g in fm.groups() if g), "")
                 if name and len(name) >= 3 and name not in seen_syms:
                     seen_syms.add(name)
+                    owner = _find_owning_module(idx, starts, ordered_mods)
+                    in_vendor = bool(owner and owner.get("is_vendor"))
                     rec = {"name": name, "line": idx, "preview": ln.strip()[:110]}
-                    if name in _GENERIC_LIB_SYMBOLS or name.startswith("_0x"):
+                    if in_vendor or name in _GENERIC_LIB_SYMBOLS or name.startswith("_0x"):
                         lib_symbols.append(rec)
                     else:
                         app_symbols.append(rec)
@@ -277,19 +291,23 @@ def build_semantic_outline(
     return {
         "bundler": bundler,
         "total_lines": len(lines),
+        "libraries": list(libraries or []),
         "obfuscation": {
             "obfuscated": bool(obf.get("obfuscated")),
             "signals": list(obf.get("signals") or []),
             "reason": obf.get("reason"),
             "hex_identifier_count": int(obf.get("hex_identifier_count") or 0),
         },
-        "modules_total": modules_total or len(modules or []),
-        "modules_indexed": len(modules or []),
+        "modules_total": modules_total or len(mods_list),
+        "modules_indexed": len(mods_list),
+        "app_modules_count": app_mod_count,
+        "vendor_modules_count": vendor_mod_count,
         "modules_truncated": bool(modules_truncated),
         "modules_reliable": bool(modules_reliable),
         "lazy_chunks_count": chunks_count,
         "sourcemap_files_count": sourcemap_files_count,
         "symbols_total": len(ordered_symbols),
+        "app_symbols_count": len(app_symbols),
         "symbols": ordered_symbols,
         "module_exports_total": len(module_exports),
         "module_exports": module_exports[:500],
@@ -320,6 +338,8 @@ def _find_owning_module(line_no: int, starts: list[int], ordered: list[dict[str,
             return {
                 "module_id": mod.get("module_id"),
                 "exports": (mod.get("exports") or [])[:5],
+                "is_vendor": bool(mod.get("is_vendor", False)),
+                "vendor_lib": mod.get("vendor_lib"),
             }
     return None
 
@@ -736,3 +756,279 @@ def find_symbol_references(
             if len(hits) >= limit:
                 break
     return hits
+
+
+_MEANINGFUL_STR_RE = re.compile(r"""["']([A-Za-z][A-Za-z0-9_./:-]{4,60})["']""")
+
+
+def build_bundle_brief(
+    lines: tuple[str, ...],
+    *,
+    outline: dict[str, Any],
+    modules: list[dict[str, Any]],
+    chunks: list[dict[str, Any]],
+    sourcemap_url: str = "",
+    sourcemap_files_count: int = 0,
+    limit_modules: int = 12,
+) -> dict[str, Any]:
+    """Build a single-call whole-bundle comprehension brief + per-module semantic cards.
+
+    Separates app modules from vendor/library modules, ranks app modules by business-logic
+    density (API routes, meaningful strings, exports, callers), groups endpoints by module,
+    and surfaces explicit ``coverage`` unread counts so agents never mistake a summary for the whole file.
+    """
+    obf = outline.get("obfuscation") or {}
+    libs = list(outline.get("libraries") or [])
+    js_chunks = [c for c in chunks if c.get("kind") != "css_chunk"]
+    css_chunks = [c for c in chunks if c.get("kind") == "css_chunk"]
+    app_mods = [m for m in modules if not m.get("is_vendor")]
+    vendor_mods = [m for m in modules if m.get("is_vendor")]
+
+    # Infer bundle role
+    if obf.get("obfuscated"):
+        role = "obfuscated_challenge"
+    elif len(modules) == 0 and len(js_chunks) >= 5:
+        role = "runtime_manifest"
+    elif len(modules) > 0 and len(vendor_mods) >= len(modules) * 0.7:
+        role = "vendor_heavy"
+    elif len(vendor_mods) > 0 and len(app_mods) > 0:
+        role = "mixed_app_and_vendor"
+    else:
+        role = "app_logic"
+
+    starts, ordered_mods = _build_module_lookup(modules)
+    routes_by_mod: dict[str, list[str]] = {}
+    for r in outline.get("api_routes") or []:
+        if not isinstance(r, dict) or not r.get("route"):
+            continue
+        owner = _find_owning_module(int(r.get("line") or 0), starts, ordered_mods)
+        mid = str(owner["module_id"]) if owner else "_top_level"
+        bucket = routes_by_mod.setdefault(mid, [])
+        if r["route"] not in bucket:
+            bucket.append(r["route"])
+
+    # Score app modules by business-logic density (routes + exports + callers + meaningful strings)
+    scored: list[tuple[int, dict[str, Any]]] = []
+    n_lines = len(lines)
+    for m in app_mods:
+        mid = str(m["module_id"])
+        m_routes = routes_by_mod.get(mid, [])
+        exps = list(m.get("exports") or [])
+        callers = list(m.get("imported_by") or [])
+        s_i = max(0, int(m.get("start_line") or 1) - 1)
+        e_i = min(n_lines, int(m.get("end_line") or s_i + 1))
+        # Sample up to 6 meaningful domain strings from the module body
+        strings_sample: list[str] = []
+        seen_s: set[str] = set()
+        for k in range(s_i, min(e_i, s_i + 80)):
+            for sm in _MEANINGFUL_STR_RE.finditer(lines[k]):
+                sv = sm.group(1)
+                if sv not in seen_s and not sv.startswith(("http://www.w3.org", "rgba(", "px")):
+                    seen_s.add(sv)
+                    strings_sample.append(sv)
+                    if len(strings_sample) >= 6:
+                        break
+            if len(strings_sample) >= 6:
+                break
+
+        score = (len(m_routes) * 6) + (len(exps) * 2) + min(8, len(callers)) + min(4, len(strings_sample))
+        card = {
+            "module_id": mid,
+            "start_line": int(m.get("start_line") or 1),
+            "end_line": int(m.get("end_line") or 1),
+            "line_count": int(m.get("line_count") or 1),
+            "routes": m_routes[:8],
+            "routes_total": len(m_routes),
+            "exports": exps[:8],
+            "strings_sample": strings_sample[:5],
+            "imports_count": len(m.get("imports") or []),
+            "imported_by_count": len(callers),
+            "imported_by_sample": callers[:6],
+        }
+        scored.append((score, card))
+
+    scored.sort(key=lambda pair: (-pair[0], pair[1]["start_line"]))
+    cap_m = max(3, min(30, int(limit_modules)))
+    top_cards = [card for _, card in scored[:cap_m]]
+
+    # Compact hosts + storage sample (reuse scan_bundle_security selectively)
+    quick = scan_bundle_security(
+        lines,
+        modules=modules,
+        sourcemap_url=sourcemap_url,
+        sourcemap_files_count=sourcemap_files_count,
+        checks=["hosts", "storage", "secrets", "sourcemap"],
+        limit_per_check=12,
+        detail="summary",
+    )
+
+    endpoints_by_module = [
+        {"module_id": mid, "routes_total": len(rlist), "routes": rlist[:8]}
+        for mid, rlist in sorted(routes_by_mod.items(), key=lambda kv: -len(kv[1]))[:12]
+    ]
+    routes_total = int(outline.get("api_routes_total") or len(outline.get("api_routes") or []))
+    routes_shown = sum(len(x["routes"]) for x in endpoints_by_module)
+
+    return {
+        "bundle_role": role,
+        "bundler": outline.get("bundler", "plain"),
+        "total_lines": len(lines),
+        "obfuscated": bool(obf.get("obfuscated", False)),
+        "libraries_detected": libs,
+        "modules_summary": {
+            "total": int(outline.get("modules_total") or len(modules)),
+            "app_modules": len(app_mods),
+            "vendor_modules": len(vendor_mods),
+        },
+        "top_app_modules": top_cards,
+        "endpoints_by_module": endpoints_by_module,
+        "secrets_total": quick.get("secrets_total", 0),
+        "secrets_preview": (quick.get("secrets") or [])[:5],
+        "hosts_total": quick.get("hosts_total", 0),
+        "hosts": [h["host"] for h in (quick.get("hosts") or [])[:12]],
+        "storage_keys_total": quick.get("storage_keys_total", 0),
+        "storage_keys": [k["key"] for k in (quick.get("storage_keys") or [])[:12]],
+        "chunks_summary": {
+            "js_chunks": len(js_chunks),
+            "css_chunks": len(css_chunks),
+        },
+        "sourcemap": {
+            "present": quick.get("sourcemap_present", False),
+            "url": quick.get("sourcemap_url"),
+            "files_count": quick.get("sourcemap_files_count", 0),
+        },
+        "coverage": {
+            "app_modules_shown": len(top_cards),
+            "app_modules_unread": max(0, len(app_mods) - len(top_cards)),
+            "routes_total": routes_total,
+            "routes_unread": max(0, routes_total - routes_shown),
+            "js_chunks_discovered": len(js_chunks),
+        },
+    }
+
+
+def trace_module_flow(
+    lines: tuple[str, ...],
+    *,
+    modules: list[dict[str, Any]],
+    outline: dict[str, Any],
+    target: str,
+    max_depth: int = 4,
+) -> dict[str, Any]:
+    """Trace upstream callers (``imported_by``) and downstream dependencies for a module_id, endpoint, or export/symbol."""
+    q = (target or "").strip()
+    if not q:
+        raise ValueError("target (module_id, route/endpoint, or export/symbol) is required")
+
+    by_id: dict[str, dict[str, Any]] = {str(m["module_id"]): m for m in modules}
+    starts, ordered_mods = _build_module_lookup(modules)
+
+    # Pre-map routes per module for compact hop annotation
+    routes_by_mod: dict[str, list[str]] = {}
+    for r in outline.get("api_routes") or []:
+        if isinstance(r, dict) and r.get("route"):
+            owner = _find_owning_module(int(r.get("line") or 0), starts, ordered_mods)
+            if owner:
+                routes_by_mod.setdefault(str(owner["module_id"]), []).append(r["route"])
+
+    # Resolve target -> seed module_ids
+    seed_ids: list[str] = []
+    match_kind = ""
+    if q in by_id:
+        seed_ids = [q]
+        match_kind = "module_id"
+    else:
+        ql = q.lower()
+        # 1. Match export name
+        for m in modules:
+            if any(str(ex).lower() == ql for ex in (m.get("exports") or [])):
+                seed_ids.append(str(m["module_id"]))
+        if seed_ids:
+            match_kind = "export"
+        else:
+            # 2. Match route / endpoint or code substring inside module span
+            for idx_0, ln in enumerate(lines):
+                if ql in ln.lower():
+                    owner = _find_owning_module(idx_0 + 1, starts, ordered_mods)
+                    if owner:
+                        mid = str(owner["module_id"])
+                        if mid not in seed_ids:
+                            seed_ids.append(mid)
+                            if len(seed_ids) >= 8:
+                                break
+            if seed_ids:
+                match_kind = "endpoint_or_code"
+
+    if not seed_ids:
+        return {
+            "found": False,
+            "target": q,
+            "match_kind": None,
+            "seed_modules": [],
+            "upstream_callers": [],
+            "entry_points": [],
+            "downstream_deps": [],
+        }
+
+    def _hop(mid: str, depth: int, via: str | None = None) -> dict[str, Any]:
+        m = by_id.get(mid) or {}
+        rec: dict[str, Any] = {
+            "module_id": mid,
+            "depth": depth,
+            "start_line": m.get("start_line"),
+            "is_vendor": bool(m.get("is_vendor", False)),
+            "exports": (m.get("exports") or [])[:6],
+            "routes_sample": (routes_by_mod.get(mid) or [])[:4],
+            "imported_by_count": len(m.get("imported_by") or []),
+        }
+        if via is not None:
+            rec["imports_target"] = via
+        return rec
+
+    depth_cap = max(1, min(8, int(max_depth)))
+    visited: set[str] = set(seed_ids)
+    frontier: list[tuple[str, int]] = [(sid, 0) for sid in seed_ids]
+    upstream: list[dict[str, Any]] = []
+    entry_points: list[str] = []
+
+    while frontier and len(upstream) < 80:
+        cur_id, d = frontier.pop(0)
+        cur_mod = by_id.get(cur_id)
+        if not cur_mod:
+            continue
+        callers = list(cur_mod.get("imported_by") or [])
+        if d > 0 and not callers and cur_id not in entry_points:
+            entry_points.append(cur_id)
+        if d >= depth_cap:
+            continue
+        for caller_id in callers:
+            cid = str(caller_id)
+            if cid in visited:
+                continue
+            visited.add(cid)
+            upstream.append(_hop(cid, d + 1, via=cur_id))
+            frontier.append((cid, d + 1))
+            caller_mod = by_id.get(cid)
+            if caller_mod and not (caller_mod.get("imported_by") or []) and cid not in entry_points:
+                entry_points.append(cid)
+
+    downstream: list[dict[str, Any]] = []
+    seen_down: set[str] = set()
+    for sid in seed_ids[:3]:
+        smod = by_id.get(sid) or {}
+        for dep in (smod.get("imports") or [])[:15]:
+            did = str(dep)
+            if did not in seen_down:
+                seen_down.add(did)
+                downstream.append(_hop(did, 1))
+
+    return {
+        "found": True,
+        "target": q,
+        "match_kind": match_kind,
+        "seed_modules": [_hop(sid, 0) for sid in seed_ids],
+        "upstream_callers_count": len(upstream),
+        "upstream_callers": upstream,
+        "entry_points": entry_points[:20],
+        "downstream_deps": downstream[:20],
+    }
