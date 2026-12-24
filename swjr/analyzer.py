@@ -790,7 +790,10 @@ def build_bundle_brief(
     # Infer bundle role (catch chunk-map runtimes with many JS/CSS chunk mappings and <= 5 modules)
     if obf.get("obfuscated"):
         role = "obfuscated_challenge"
-    elif (len(modules) <= 5 and (len(js_chunks) >= 5 or len(css_chunks) >= 5)):
+    elif (
+        (len(modules) <= 40 and len(js_chunks) + len(css_chunks) >= 20 and not (outline.get("api_routes") or []))
+        or (len(modules) <= 5 and (len(js_chunks) >= 5 or len(css_chunks) >= 5))
+    ):
         role = "runtime_manifest"
     elif len(modules) > 0 and len(vendor_mods) >= len(modules) * 0.7:
         role = "vendor_heavy"
@@ -913,6 +916,34 @@ def build_bundle_brief(
     return res_brief
 
 
+def _find_import_cycle(seed_ids: list[str], by_id: dict[str, dict[str, Any]], visited: set[str]) -> list[str]:
+    """Find one caller-cycle (A -> B -> ... -> A over ``imported_by`` edges) among visited modules, else []."""
+    color: dict[str, int] = {}  # 1 = on stack, 2 = done
+    for root in seed_ids:
+        if color.get(root):
+            continue
+        stack: list[tuple[str, int]] = [(root, 0)]
+        path: list[str] = [root]
+        color[root] = 1
+        while stack:
+            node, idx = stack[-1]
+            callers = [str(c) for c in (by_id.get(node, {}).get("imported_by") or []) if str(c) in visited]
+            if idx < len(callers):
+                stack[-1] = (node, idx + 1)
+                nxt = callers[idx]
+                if color.get(nxt) == 1:
+                    return path[path.index(nxt) :] + [nxt]
+                if not color.get(nxt):
+                    color[nxt] = 1
+                    path.append(nxt)
+                    stack.append((nxt, 0))
+            else:
+                color[node] = 2
+                stack.pop()
+                path.pop()
+    return []
+
+
 def trace_module_flow(
     lines: tuple[str, ...],
     *,
@@ -920,14 +951,43 @@ def trace_module_flow(
     outline: dict[str, Any],
     target: str,
     max_depth: int = 4,
+    extra_modules: list[dict[str, Any]] | None = None,
+    extra_entries: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Trace upstream callers (``imported_by``) and downstream dependencies for a module_id, endpoint, or export/symbol."""
+    """Trace upstream callers (``imported_by``) and downstream dependencies for a module_id, endpoint, or export/symbol.
+
+    ``extra_modules`` / ``extra_entries`` let the walk continue through other loaded bundles of the same site
+    (e.g. a seed in a lazy chunk reaching the webpack entry module that lives in the index bundle).
+    """
     q = (target or "").strip()
     if not q:
         raise ValueError("target (module_id, route/endpoint, or export/symbol) is required")
 
     by_id: dict[str, dict[str, Any]] = {str(m["module_id"]): m for m in modules}
     starts, ordered_mods = _build_module_lookup(modules)
+
+    cross_bundle_used = False
+    if extra_modules:
+        rev_extra: dict[str, list[str]] = {}
+        for em in extra_modules:
+            for dep in em.get("imports") or []:
+                rev_extra.setdefault(str(dep), []).append(str(em["module_id"]))
+        merged: dict[str, dict[str, Any]] = {}
+        for mid, m in by_id.items():
+            extra_callers = rev_extra.get(mid)
+            if extra_callers:
+                m = dict(m)
+                m["imported_by"] = sorted(set([str(x) for x in (m.get("imported_by") or [])] + extra_callers))
+                cross_bundle_used = True
+            merged[mid] = m
+        for em in extra_modules:
+            mid = str(em["module_id"])
+            if mid not in merged:
+                merged[mid] = em
+        by_id_primary = set(by_id)
+        by_id = merged
+    else:
+        by_id_primary = set(by_id)
 
     # Pre-map routes per module for compact hop annotation
     routes_by_mod: dict[str, list[str]] = {}
@@ -992,7 +1052,7 @@ def trace_module_flow(
         return rec
 
     # Detect explicit Webpack entry points in this bundle (e.g. `e.s = 98898` or `e.O(0, [...], () => e(98898))`)
-    webpack_entries: set[str] = set()
+    webpack_entries: set[str] = set(extra_entries or ())
     for ln in lines[-200:]:
         for em in re.finditer(r"""\b[A-Za-z_$]\w{0,3}\.s\s*=\s*(\d{1,8})|\b[A-Za-z_$]\w{0,3}\.O\([^)]*=>\s*[A-Za-z_$]\w{0,3}\(\s*(\d{1,8})\s*\)""", ln):
             eid = em.group(1) or em.group(2)
@@ -1045,6 +1105,16 @@ def trace_module_flow(
                 seen_down.add(did)
                 downstream.append(_hop(did, 1))
 
+    cycle: list[str] = []
+    root_candidates: list[dict[str, Any]] = []
+    if not entry_points:
+        cycle = _find_import_cycle(seed_ids, by_id, visited)
+        ranked = sorted(
+            (u for u in upstream),
+            key=lambda u: (-int(u.get("imported_by_count") or 0), int(u.get("depth") or 0)),
+        )
+        root_candidates = ranked[:5]
+
     return {
         "found": True,
         "target": q,
@@ -1053,6 +1123,27 @@ def trace_module_flow(
         "upstream_callers_count": len(upstream),
         "upstream_callers": upstream,
         "entry_points": entry_points[:20],
+        "cycle_detected": bool(cycle),
+        "cycle": cycle,
+        "root_candidates": root_candidates,
+        "cross_bundle_used": cross_bundle_used,
+        "external_modules_reached": sorted(m for m in visited if m not in by_id_primary)[:20],
         "max_depth_frontier": max_depth_frontier[:15],
         "downstream_deps": downstream[:20],
     }
+
+
+_WEBPACK_ENTRY_RE = re.compile(
+    r"""\b[A-Za-z_$]\w{0,3}\.s\s*=\s*(\d{1,8})|\b[A-Za-z_$]\w{0,3}\.O\([^)]*=>\s*[A-Za-z_$]\w{0,3}\(\s*(\d{1,8})\s*\)"""
+)
+
+
+def find_webpack_entries(lines: tuple[str, ...] | list[str]) -> set[str]:
+    """Detect explicit webpack entry module IDs near the end of a bundle (``e.s = 98898`` / ``e.O(0,[..],()=>e(98898))``)."""
+    out: set[str] = set()
+    for ln in list(lines)[-200:]:
+        for em in _WEBPACK_ENTRY_RE.finditer(ln):
+            eid = em.group(1) or em.group(2)
+            if eid:
+                out.add(eid)
+    return out

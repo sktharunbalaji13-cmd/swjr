@@ -30,6 +30,7 @@ from .analyzer import (
     find_symbol_references,
     scan_bundle_security,
     trace_module_flow,
+    find_webpack_entries,
 )
 from .beautifier import beautify_js
 from .chunks import (
@@ -1201,14 +1202,47 @@ class SWJREngine:
             "next_hint": "; ".join(hints) + "." if hints else f"Use swjr_trace(bundle_id='{bundle_id}', target=...) or swjr_module to inspect specific flows.",
         }
 
-    def trace(self, bundle_id: str, target: str, *, max_depth: int = 4) -> dict[str, Any]:
-        """Trace upstream callers (``imported_by``) and downstream dependencies for a module_id, endpoint/route, or export/symbol."""
+    def trace(self, bundle_id: str, target: str, *, max_depth: int = 4, cross_bundle: bool = True) -> dict[str, Any]:
+        """Trace upstream callers (``imported_by``) and downstream dependencies for a module_id, endpoint/route, or export/symbol.
+
+        With ``cross_bundle=True`` (default) the walk continues through the site's other cached bundles so a seed
+        in a lazy chunk can reach the webpack entry module that lives in the index/runtime bundle.
+        """
         row = self._require_bundle(bundle_id)
         lines = tuple(str(row["beautified_text"]).splitlines())
         out = json.loads(row["outline_json"] or "{}")
         mods = json.loads(row["modules_json"] or "[]")
+        extra_modules: list[dict[str, Any]] = []
+        extra_entries: set[str] = set()
+        if cross_bundle:
+            primary_ids = {str(m["module_id"]) for m in mods}
+            for meta in self.store.list_bundles():
+                oid = str(meta["bundle_id"])
+                if oid == bundle_id:
+                    continue
+                orow = self.store.get_bundle(oid)
+                if not orow:
+                    continue
+                omods = json.loads(orow["modules_json"] or "[]")
+                if not omods:
+                    continue
+                for om in omods:
+                    if str(om.get("module_id")) in primary_ids:
+                        continue  # id collision across bundles: prefer the primary bundle's module
+                    cm = dict(om)
+                    cm["bundle_id"] = oid
+                    extra_modules.append(cm)
+                extra_entries |= find_webpack_entries(str(orow["beautified_text"]).splitlines())
         try:
-            traced = trace_module_flow(lines, modules=mods, outline=out, target=target, max_depth=max_depth)
+            traced = trace_module_flow(
+                lines,
+                modules=mods,
+                outline=out,
+                target=target,
+                max_depth=max_depth,
+                extra_modules=extra_modules or None,
+                extra_entries=extra_entries or None,
+            )
         except ValueError as exc:
             raise SWJRError("INVALID_ARGUMENT", str(exc)) from exc
         if not traced["found"]:

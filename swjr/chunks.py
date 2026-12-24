@@ -214,12 +214,12 @@ _NON_MODULE_PROP_NAMES = frozenset(
 
 
 _LIBRARY_FINGERPRINTS: tuple[tuple[str, re.Pattern[str], re.Pattern[str] | None], ...] = (
-    ("react", re.compile(r"__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED|react\.element|Symbol\.for\(['\"]react\.transitional\.element['\"]\)"), re.compile(r"""(?:exports\.version\s*=\s*|version\s*[:=]\s*)["'](1[6-9]\.\d+\.\d+[^"']{0,16})["']""")),
-    ("react-dom", re.compile(r"react-dom|__REACT_DEVTOOLS_GLOBAL_HOOK__|createRoot"), re.compile(r"""react-dom[^"']{0,40}["']?(1[6-9]\.\d+\.\d+)""")),
-    ("axios", re.compile(r"AxiosError|ERR_BAD_REQUEST|validateStatus.*Axios|isAxiosError"), re.compile(r"""(?:axios["']?\s*[:/]\s*["']?|["']Axios["'][^;]{0,80}version\s*[:=]\s*["']|version\s*[:=]\s*["'])([01]\.\d+\.\d+)["']?""")),
-    ("firebase", re.compile(r"firebaseapp\.com|@firebase/|initializeApp|getAuth|messagingSenderId"), re.compile(r"""(?:SDK_VERSION\s*=\s*["']|firebase(?:js|[-/]))(\d+\.\d+\.\d+[^"']{0,12})""")),
+    ("react", re.compile(r"__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED|react\.element|Symbol\.for\(['\"]react\.transitional\.element['\"]\)"), re.compile(r"""(?:\.version\s*=\s*|\bReact\.version\s*[:=]\s*)["'](1[6-9]\.\d+\.\d+[^"']{0,16})["']""")),
+    ("react-dom", re.compile(r"react-dom|__REACT_DEVTOOLS_GLOBAL_HOOK__|createRoot"), re.compile(r"""(?:reconcilerVersion|rendererVersion)["']?\s*[:=]\s*["'](1[6-9]\.\d+\.\d+[^"']{0,16})["']""")),
+    ("axios", re.compile(r"AxiosError|ERR_BAD_REQUEST|validateStatus.*Axios|isAxiosError"), re.compile(r"""\bVERSION["']?\s*[:=]\s*["']([01]\.\d+\.\d+)["']""")),
+    ("firebase", re.compile(r"firebaseapp\.com|@firebase/|initializeApp|getAuth|messagingSenderId"), re.compile(r"""(?:registerVersion\(\s*["']firebase["']\s*,\s*["']|SDK_VERSION\s*[:=]\s*["'])(\d+\.\d+\.\d+[^"']{0,12})""")),
     ("qs", re.compile(r"allowPrototypes|arrayLimit.*parseArrays|strictNullHandling"), None),
-    ("lodash", re.compile(r"__lodash_hash_undefined__|lodash|FUNC_ERROR_TEXT"), re.compile(r"""["'](4\.17\.\d+)["']""")),
+    ("lodash", re.compile(r"__lodash_hash_undefined__|lodash|FUNC_ERROR_TEXT"), re.compile(r"""\bVERSION\s*=\s*["'](4\.\d+\.\d+)["']""")),
     ("redux", re.compile(r"@@redux/INIT|combineReducers|applyMiddleware"), None),
     ("zustand", re.compile(r"createStore|useStore.*zustand"), None),
     ("vue", re.compile(r"__VUE__|createVNode|__v_isRef"), re.compile(r"""vue["']?\s*[:=]\s*["']([23]\.\d+\.\d+)["']""")),
@@ -252,12 +252,19 @@ def detect_libraries(source: str) -> list[dict[str, Any]]:
     raw = source or ""
     found: list[dict[str, Any]] = []
     for name, pat, ver_pat in _LIBRARY_FINGERPRINTS:
-        if pat.search(raw):
+        fm = pat.search(raw)
+        if fm:
             ver = None
             if ver_pat is not None:
-                vm = ver_pat.search(raw)
-                if vm:
-                    ver = vm.group(1)
+                # Bind versions to the library: only accept a version constant within a window around the library's own marker
+                for m in pat.finditer(raw):
+                    lo = max(0, m.start() - 20_000)
+                    vm = ver_pat.search(raw, lo, m.end() + 20_000)
+                    if vm:
+                        ver = vm.group(1)
+                        break
+                    if m.start() > fm.start() + 400_000:
+                        break
             found.append({"name": name, "version": ver})
     return found
 

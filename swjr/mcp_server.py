@@ -115,8 +115,8 @@ def build_swjr_mcp(db_path: str | Path | None = None) -> Any:
             "module(s) and walks the reverse import graph (imported_by) upward to UI/page entry points plus downstream deps."
         ),
     )
-    async def swjr_trace(bundle_id: str, target: str, max_depth: int = 4) -> dict[str, Any]:
-        return await _safe_call(engine.trace, bundle_id, target, max_depth=max_depth)
+    async def swjr_trace(bundle_id: str, target: str, max_depth: int = 4, cross_bundle: bool = True) -> dict[str, Any]:
+        return await _safe_call(engine.trace, bundle_id, target, max_depth=max_depth, cross_bundle=cross_bundle)
 
     @mcp.tool(
         name="swjr_outline",

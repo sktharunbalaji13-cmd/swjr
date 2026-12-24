@@ -860,3 +860,73 @@ def test_v23_brief_vendor_separation_trace_and_hidden_sourcemap_probe(tmp_path: 
     rt_js = 'c.u=function(e){return 1===e?"a.js":2===e?"b.js":3===e?"c.js":4===e?"d.js":5===e?"e.js":e+".js";};'
     rt_loaded = asyncio.run(eng.load("inline://runtime_only.js", inline_code=rt_js))
     assert eng.brief(rt_loaded["bundle_id"])["bundle_role"] == "runtime_manifest"
+
+
+def test_v232_trace_cycles_cross_bundle_runtime_role_and_version_binding(tmp_path: Path) -> None:
+    """Regression suite for SWJR v2.3.2: trace cycle/root candidates + cross-bundle entry, runtime role gate, bound library versions."""
+    eng = SWJREngine(db_path=tmp_path / "v232.db")
+
+    # 1. Import cycle (10 <- 30 <- 20 <- 10) with no zero-importer: cycle_detected + root_candidates, not a silent []
+    cyc = (
+        '(self.__LOADABLE_LOADED_CHUNKS__=[]).push([[1],{\n'
+        '  10: function(e, t, n) { var b = n(20); return b; },\n'
+        '  20: function(e, t, n) { var c = n(30); return c; },\n'
+        '  30: function(e, t, n) { var a = n(10); return a; }\n'
+        '}]);\n'
+    )
+    cy = asyncio.run(eng.load("inline://cycle.js", inline_code=cyc))
+    tr_c = eng.trace(cy["bundle_id"], "10", cross_bundle=False)
+    assert tr_c["entry_points"] == []
+    assert tr_c["cycle_detected"] is True
+    assert tr_c["cycle"][0] == tr_c["cycle"][-1]
+    assert set(tr_c["cycle"]) == {"10", "20", "30"}
+    assert tr_c["root_candidates"]
+
+    # 2. Cross-bundle trace: seed in a lazy chunk reaches the webpack entry (98898) that lives in the index bundle
+    chunk_js = (
+        '(self.__LOADABLE_LOADED_CHUNKS__=[]).push([[5283],{\n'
+        '  500: function(e, t, n) { return fetch("/api/x/chunk_only_route"); }\n'
+        '}]);\n'
+    )
+    index_js = (
+        '(self.__LOADABLE_LOADED_CHUNKS__=[]).push([[1],{\n'
+        '  98898: function(e, t, n) { var c = n(500); return c; }\n'
+        '}]);\n'
+        'e.s = 98898;\n'
+    )
+    ck = asyncio.run(eng.load("inline://xb_chunk.js", inline_code=chunk_js))
+    asyncio.run(eng.load("inline://xb_index.js", inline_code=index_js))
+    tr_x = eng.trace(ck["bundle_id"], "500")
+    assert tr_x["cross_bundle_used"] is True
+    assert tr_x["entry_points"] == ["98898"]
+    assert "98898" in tr_x["external_modules_reached"]
+    tr_x_off = eng.trace(ck["bundle_id"], "500", cross_bundle=False)
+    assert tr_x_off["entry_points"] == ["500"] or tr_x_off["entry_points"] == []
+    assert tr_x_off["cross_bundle_used"] is False
+
+    # 3. Runtime role gate: 12 modules + 25 chunk mappings + no routes -> runtime_manifest
+    mods = ",\n".join(f"  {i}: function(e, t, n) {{ return {i}; }}" for i in range(1, 13))
+    ternaries = ":".join(f'{i}===e?"c{i}.js"' for i in range(1, 26))
+    rt_js = (
+        f'(self.__LOADABLE_LOADED_CHUNKS__=[]).push([[0],{{\n{mods}\n}}]);\n'
+        f'c.p="https://cdn.example.com/a/";\nc.u=function(e){{return {ternaries}:e+".js";}};\n'
+    )
+    rt = asyncio.run(eng.load("inline://rt12.js", inline_code=rt_js))
+    assert eng.brief(rt["bundle_id"])["bundle_role"] == "runtime_manifest"
+
+    # 4. Version binding: bound constants captured; unbound {version:"0.31.0"} is NOT reported as axios
+    from swjr.chunks import detect_libraries
+
+    libs = {
+        l["name"]: l["version"]
+        for l in detect_libraries(
+            'registerVersion("firebase","10.7.1","app"); initializeApp({}); '
+            'var lodash_hash = "__lodash_hash_undefined__"; Lodash.VERSION = "4.17.21"; '
+            'var d={reconcilerVersion:"18.2.0"}; createRoot(); '
+            'function AxiosError(){}; var unbound_mod = {version:"0.31.0"};'
+        )
+    }
+    assert libs["firebase"] == "10.7.1"
+    assert libs["lodash"] == "4.17.21"
+    assert libs["react-dom"] == "18.2.0"
+    assert libs["axios"] is None
